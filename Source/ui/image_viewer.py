@@ -48,6 +48,7 @@ class ImageViewer(QGraphicsView):
         self._fit_mode = True
         self._roi_items: list[RoiItem] = []
         self._ri_grid_items: list[QGraphicsRectItem | QGraphicsSimpleTextItem] = []
+        self._usaf_center_items: list[QGraphicsRectItem | QGraphicsLineItem | QGraphicsSimpleTextItem] = []
         self._roi_guide_enabled = False
         self._roi_guide_root: QGraphicsRectItem | None = None
         self._roi_guide_horizontal: QGraphicsLineItem | None = None
@@ -74,6 +75,7 @@ class ImageViewer(QGraphicsView):
         return self.transform().m11() * 100.0
 
     def set_image(self, pixmap: QPixmap, width: int, height: int) -> None:
+        self.clear_usaf_center_guides()
         self.clear_ri_grid()
         self.clear_rois()
         self._pixmap_item.setPixmap(pixmap)
@@ -88,6 +90,7 @@ class ImageViewer(QGraphicsView):
         self._pixmap_item.setPixmap(pixmap)
 
     def clear_image(self) -> None:
+        self.clear_usaf_center_guides()
         self._clear_roi_guide()
         self.clear_ri_grid()
         self.clear_rois()
@@ -183,9 +186,12 @@ class ImageViewer(QGraphicsView):
         self._roi_guide_field_07 = field_07
 
     def add_roi(self, data: RoiData) -> RoiItem:
-        if len(self._roi_items) >= MAXIMUM_ROI_COUNT:
+        pattern_count = sum(item.data.roi_role == "PATTERN" for item in self._roi_items)
+        if len(self._roi_items) >= MAXIMUM_ROI_COUNT or (
+            data.roi_role == "PATTERN" and pattern_count >= 5
+        ):
             raise ValueError(
-                f"ROI는 최대 {MAXIMUM_ROI_COUNT}개까지 생성할 수 있습니다."
+                "Pattern ROI는 최대 5개이며 White/Black 기준 ROI를 각각 1개 추가할 수 있습니다."
             )
         data.validate(self._image_width, self._image_height)
         item = RoiItem(
@@ -259,6 +265,7 @@ class ImageViewer(QGraphicsView):
         return True
 
     def clear_rois(self) -> None:
+        self.clear_usaf_center_guides()
         self._cancel_drawing()
         for item in self._roi_items:
             self._scene.removeItem(item)
@@ -319,6 +326,49 @@ class ImageViewer(QGraphicsView):
         for item in self._ri_grid_items:
             self._scene.removeItem(item)
         self._ri_grid_items.clear()
+
+    def show_usaf_center_guides(
+        self,
+        rois: list[RoiData],
+        band_width: int,
+        directions: dict[int, str] | None = None,
+    ) -> None:
+        """Display the measurement band and reference roles without changing pixels."""
+        self.clear_usaf_center_guides()
+        band_width = max(1, int(band_width))
+        for roi in rois:
+            if roi.roi_role == "PATTERN":
+                pen = QPen(QColor(255, 255, 0, 220), 1.0, Qt.PenStyle.DashLine)
+                pen.setCosmetic(True)
+                direction = (directions or {}).get(roi.number, roi.direction)
+                if direction == "H":
+                    center = roi.x + roi.width / 2.0
+                    item = QGraphicsRectItem(center-band_width/2, roi.y, band_width, roi.height)
+                elif direction == "V":
+                    center = roi.y + roi.height / 2.0
+                    item = QGraphicsRectItem(roi.x, center-band_width/2, roi.width, band_width)
+                else:
+                    continue
+                item.setPen(pen)
+                item.setBrush(QBrush(QColor(255, 255, 0, 25)))
+                item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                item.setZValue(24)
+                self._scene.addItem(item)
+                self._usaf_center_items.append(item)
+            elif roi.roi_role in {"WHITE_REFERENCE", "BLACK_REFERENCE"}:
+                color = QColor("#5ad7ff") if roi.roi_role == "WHITE_REFERENCE" else QColor("#dc50dc")
+                label = QGraphicsSimpleTextItem("WHITE REF" if roi.roi_role == "WHITE_REFERENCE" else "BLACK REF")
+                label.setBrush(QBrush(color))
+                label.setPos(roi.x + 3, roi.y + 3)
+                label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                label.setZValue(24)
+                self._scene.addItem(label)
+                self._usaf_center_items.append(label)
+
+    def clear_usaf_center_guides(self) -> None:
+        for item in self._usaf_center_items:
+            self._scene.removeItem(item)
+        self._usaf_center_items.clear()
 
     def _roi_changed(self, item: RoiItem) -> None:
         item.to_data()
@@ -399,6 +449,7 @@ class ImageViewer(QGraphicsView):
             and self.has_image
             and self._roi_drawing_enabled
             and len(self._roi_items) < MAXIMUM_ROI_COUNT
+            and sum(item.data.roi_role == "PATTERN" for item in self._roi_items) < 5
             and not self._roi_at(event.position().toPoint())
         ):
             position = self.image_position(event.position().toPoint())

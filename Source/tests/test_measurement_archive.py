@@ -129,3 +129,26 @@ def test_overlay_osd_stays_visible_for_edge_rois_and_long_labels() -> None:
 
     assert rendered.shape == (80, 120, 3)
     assert np.count_nonzero(rendered) > 0
+
+
+def test_overlay_uses_detected_usaf_direction_for_center_band() -> None:
+    image = np.zeros((80, 120), dtype=np.uint8)
+    horizontal_bars = RoiData(1, "ROI 1", 10, 10, 30, 30, direction="Auto")
+    vertical_bars = RoiData(2, "ROI 2", 70, 10, 30, 30, direction="Auto")
+
+    rendered = render_result_overlay(
+        image,
+        mode="USAF",
+        status="PASS",
+        rois=[horizontal_bars, vertical_bars],
+        roi_directions={1: "H", 2: "V"},
+        center_band_width=1,
+    )
+
+    guide_color = np.array([255, 255, 0], dtype=np.uint8)
+    # Horizontal bars are sampled vertically through the ROI center.
+    assert np.array_equal(rendered[20, 25], guide_color)
+    assert not np.array_equal(rendered[25, 20], guide_color)
+    # Vertical bars are sampled horizontally through the ROI center.
+    assert np.array_equal(rendered[25, 80], guide_color)
+    assert not np.array_equal(rendered[20, 85], guide_color)

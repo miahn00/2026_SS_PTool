@@ -45,7 +45,7 @@ class RoiItem(QGraphicsRectItem):
         self._original_geometry = QRectF()
         self._press_scene_position = QPointF()
 
-        color = QColor(ROI_COLORS[(data.number - 1) % len(ROI_COLORS)])
+        color = self._role_color()
         self._base_color = color
         pen = QPen(color, 2)
         pen.setCosmetic(True)
@@ -82,8 +82,20 @@ class RoiItem(QGraphicsRectItem):
         self.setPos(self.data.x, self.data.y)
         self.setRect(0, 0, self.data.width, self.data.height)
         self._label.setText(self.data.name)
+        self._base_color = self._role_color()
+        pen = QPen(self._base_color, 2)
+        pen.setCosmetic(True)
+        self.setPen(pen)
+        self._label.setBrush(QBrush(self._base_color))
         self.refresh_active()
         self.update()
+
+    def _role_color(self) -> QColor:
+        if self.data.roi_role == "WHITE_REFERENCE":
+            return QColor("#5ad7ff")
+        if self.data.roi_role == "BLACK_REFERENCE":
+            return QColor("#dc50dc")
+        return QColor(ROI_COLORS[(self.data.number - 1) % len(ROI_COLORS)])
 
     def set_measurement_result(self, status: str | None, text: str = "") -> None:
         """판정 상태를 테두리 색상과 ROI 라벨에 반영한다."""
@@ -93,6 +105,7 @@ class RoiItem(QGraphicsRectItem):
             "INVALID": QColor("#ff9100"),
             "OUT_OF_RANGE": QColor("#ff9100"),
             "MEASURED": QColor("#2979ff"),
+            "PREVIEW": QColor("#00b8d4"),
             "INACTIVE": QColor("#9e9e9e"),
         }.get(status, self._base_color)
         pen = QPen(color, 3 if status else 2)

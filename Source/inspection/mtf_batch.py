@@ -31,6 +31,7 @@ class RoiMtfResult:
     usaf_group: int | None = None
     usaf_element: int | None = None
     raw_profile: NDArray[np.float64] | None = None
+    normalization_detail: dict | None = None
 
 
 @dataclass(slots=True, frozen=True)

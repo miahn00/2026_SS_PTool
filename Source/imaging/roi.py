@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 
 
-MAXIMUM_ROI_COUNT = 5
+MAXIMUM_PATTERN_ROI_COUNT = 5
+MAXIMUM_REFERENCE_ROI_COUNT = 2
+MAXIMUM_ROI_COUNT = MAXIMUM_PATTERN_ROI_COUNT + MAXIMUM_REFERENCE_ROI_COUNT
 
 
 @dataclass(slots=True)
@@ -28,6 +30,7 @@ class RoiData:
     usaf_element: int | None = None
     direction: str = "Auto"
     include_in_judgment: bool = True
+    roi_role: str = "PATTERN"
 
     def validate(self, image_width: int, image_height: int) -> None:
         if self.number < 1:
@@ -50,6 +53,9 @@ class RoiData:
             raise ValueError("USAF Element는 1~6 범위여야 합니다.")
         if self.direction not in {"Auto", "H", "V"}:
             raise ValueError("측정 방향은 Auto, H, V 중 하나여야 합니다.")
+
+        if self.roi_role not in {"PATTERN", "WHITE_REFERENCE", "BLACK_REFERENCE"}:
+            raise ValueError("ROI role must be PATTERN, WHITE_REFERENCE, or BLACK_REFERENCE.")
 
     def to_dict(self) -> dict[str, int | str | bool]:
         return asdict(self)
@@ -91,6 +97,7 @@ class RoiData:
             ),
             direction=str(value.get("direction", "Auto")),
             include_in_judgment=bool(value.get("include_in_judgment", True)),
+            roi_role=str(value.get("roi_role", "PATTERN")),
         )
 
 
@@ -138,7 +145,7 @@ def load_rois(
     image_width: int,
     image_height: int,
     *,
-    maximum_count: int = MAXIMUM_ROI_COUNT,
+    maximum_count: int = MAXIMUM_PATTERN_ROI_COUNT,
 ) -> list[RoiData]:
     """JSON에서 ROI를 읽고 개수, 번호, 영상 경계를 검증한다."""
     try:

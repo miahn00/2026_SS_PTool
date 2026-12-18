@@ -127,6 +127,16 @@ class UsafResultDialog(QDialog):
                 linewidth=1.0,
                 label=f"Dark {item.measurement.dark_level:.1f}",
             )
+        if item.normalization_detail:
+            detail = item.normalization_detail
+            axes.scatter(
+                detail["peak_indices"], detail["peak_values"],
+                color="#d32f2f", marker="o", zorder=5, label="3-Bar peaks",
+            )
+            axes.scatter(
+                detail["valley_indices"], detail["valley_values"],
+                color="#283593", marker="v", zorder=5, label="2 valleys",
+            )
         axes.set_xlabel("ROI pixel position")
         axes.set_ylabel("Brightness level")
         axes.grid(True, alpha=0.25)
@@ -171,6 +181,15 @@ class UsafResultDialog(QDialog):
             f"MTF: {measurement.mtf_at_detected_frequency_percent:.2f}%"
             if measurement is not None else "Bright: -    Dark: -    CTF: -    MTF: -"
         )
+        if item.normalization_detail:
+            detail = item.normalization_detail
+            values += (
+                f"\nCTF0: {detail['reference_ctf'] * 100:.3f}%    "
+                f"CTF_raw: {detail['raw_ctf'] * 100:.3f}%    "
+                f"CTF_norm: {detail['normalized_ctf'] * 100:.3f}%\n"
+                f"MTF(first order): pi/4 x {detail['normalized_ctf']:.5f} "
+                f"= {detail['estimated_mtf'] * 100:.3f}%"
+            )
         header = (
             f"USAF ROI {item.roi_number} 측정 결과\n"
             f"분석 일시: {analyzed_at}    파일명: {source_filename}\n"

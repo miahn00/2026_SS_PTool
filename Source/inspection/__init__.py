@@ -49,6 +49,13 @@ from .slanted_edge_batch import (
     RoiSlantedEdgeResult,
     measure_rois_slanted_edge,
 )
+from .usaf_normalized import (
+    UsafReferenceResult,
+    center_band_profile,
+    detect_three_bar_levels,
+    measure_rois_usaf_normalized,
+    normalized_calculation_text,
+)
 
 __all__ = [
     "DistortionMeasurementResult",
@@ -94,4 +101,9 @@ __all__ = [
     "measure_slanted_edge",
     "sample_mtf_curve_at_1_lpmm",
     "measure_rois_slanted_edge",
+    "UsafReferenceResult",
+    "center_band_profile",
+    "detect_three_bar_levels",
+    "measure_rois_usaf_normalized",
+    "normalized_calculation_text",
 ]

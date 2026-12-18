@@ -71,6 +71,8 @@ def save_measurement_archive(
     measured_at: datetime | None = None,
     popup_figure: Any | None = None,
     corrected_image: np.ndarray | None = None,
+    measurement_input: np.ndarray | None = None,
+    calculation_text: str | None = None,
 ) -> Path:
     """Write one self-contained archive and verify the TIFF pixel round trip."""
     measured_at = measured_at or datetime.now().astimezone()
@@ -96,6 +98,8 @@ def save_measurement_archive(
     popup_result_path = archive / "popup_result.tiff"
     corrected_path = archive / "black_level_corrected.tiff"
     manifest_path = archive / "measurement.json"
+    measurement_input_path = archive / "measurement_input.tiff"
+    calculation_path = archive / "calculation.txt"
 
     try:
         tifffile.imwrite(original_path, original, photometric="minisblack" if original.ndim == 2 else "rgb")
@@ -114,6 +118,17 @@ def save_measurement_archive(
                 corrected,
                 photometric="minisblack" if corrected.ndim == 2 else "rgb",
             )
+        if measurement_input is not None:
+            measured_input = np.asarray(measurement_input)
+            if measured_input.dtype not in (np.uint8, np.uint16) or measured_input.shape != original.shape:
+                raise ValueError("measurement_input은 원본과 같은 크기의 uint8/uint16 영상이어야 합니다.")
+            tifffile.imwrite(
+                measurement_input_path,
+                measured_input,
+                photometric="minisblack" if measured_input.ndim == 2 else "rgb",
+            )
+        if calculation_text is not None:
+            calculation_path.write_text(calculation_text, encoding="utf-8")
         if popup_figure is not None:
             popup_figure.savefig(
                 popup_result_path,
@@ -148,6 +163,10 @@ def save_measurement_archive(
                 "black_level_corrected_filename": (
                     corrected_path.name if corrected_image is not None else None
                 ),
+                "measurement_input_filename": (
+                    measurement_input_path.name if measurement_input is not None else None
+                ),
+                "calculation_filename": calculation_path.name if calculation_text is not None else None,
                 "width": int(original.shape[1]),
                 "height": int(original.shape[0]),
                 "dtype": original.dtype.name,
@@ -159,6 +178,12 @@ def save_measurement_archive(
                 ),
                 "black_level_corrected_sha256": (
                     _sha256(corrected_path) if corrected_image is not None else None
+                ),
+                "measurement_input_sha256": (
+                    _sha256(measurement_input_path) if measurement_input is not None else None
+                ),
+                "calculation_sha256": (
+                    _sha256(calculation_path) if calculation_text is not None else None
                 ),
             },
             "settings": _json_value(settings),
@@ -174,6 +199,8 @@ def save_measurement_archive(
             manifest_path,
             popup_result_path,
             corrected_path,
+            measurement_input_path,
+            calculation_path,
             result_path,
             original_path,
         ):
@@ -210,6 +237,10 @@ def render_result_overlay(
     status: str,
     rois: list[RoiData] | None = None,
     roi_labels: dict[int, str] | None = None,
+    roi_statuses: dict[int, str] | None = None,
+    roi_directions: dict[int, str] | None = None,
+    center_band_width: int | None = None,
+    summary_lines: list[str] | None = None,
     ri_cells: list[tuple[tuple[int, int, int, int], str, str]] | None = None,
     detected_points: np.ndarray | None = None,
     fitted_points: np.ndarray | None = None,
@@ -236,12 +267,32 @@ def render_result_overlay(
     scale = max(0.45, min(canvas.shape[:2]) / 600.0)
     thickness = max(1, int(round(scale * 2)))
     status_color = (0, 220, 0) if status in {"PASS", "VALID"} else (255, 70, 50)
-    _draw_text_inside(canvas, f"{mode}  {status}", 8, max(18, int(24 * scale)), scale, status_color, thickness)
+    placed_labels: list[tuple[int, int, int, int]] = []
+    header_box = _draw_text_inside(canvas, f"{mode}  {status}", 8, max(18, int(24 * scale)), scale, status_color, thickness)
+    placed_labels.append(header_box)
     for roi in rois or []:
-        color = (0, 220, 0) if status == "PASS" else (255, 190, 0)
+        item_status = (roi_statuses or {}).get(roi.number, status)
+        if roi.roi_role == "WHITE_REFERENCE":
+            color = (90, 220, 255)
+        elif roi.roi_role == "BLACK_REFERENCE":
+            color = (220, 80, 220)
+        else:
+            color = (0, 220, 0) if item_status == "PASS" else ((255, 70, 50) if item_status == "FAIL" else (255, 190, 0))
         cv2.rectangle(canvas, (roi.x, roi.y), (roi.x + roi.width - 1, roi.y + roi.height - 1), color, thickness)
+        if center_band_width and roi.roi_role == "PATTERN":
+            band = max(1, int(center_band_width))
+            direction = (roi_directions or {}).get(roi.number, roi.direction)
+            if direction == "H":
+                cx = roi.x + roi.width // 2
+                cv2.line(canvas, (cx, roi.y), (cx, roi.y + roi.height - 1), (255, 255, 0), thickness)
+                cv2.rectangle(canvas, (cx-band//2, roi.y), (cx+(band-1)//2, roi.y+roi.height-1), (255, 255, 0), 1)
+            elif direction == "V":
+                cy = roi.y + roi.height // 2
+                cv2.line(canvas, (roi.x, cy), (roi.x + roi.width - 1, cy), (255, 255, 0), thickness)
+                cv2.rectangle(canvas, (roi.x, cy-band//2), (roi.x+roi.width-1, cy+(band-1)//2), (255, 255, 0), 1)
         label = (roi_labels or {}).get(roi.number, roi.name)
-        _draw_text_inside(canvas, label, roi.x, roi.y - 4, scale * 0.7, color, thickness)
+        box = _draw_text_avoiding(canvas, label, roi, scale * 0.7, color, thickness, placed_labels)
+        placed_labels.append(box)
     color_map = {"CENTER": (0, 230, 100), "LOW": (255, 40, 40), "MID": (255, 180, 0), "OK": (40, 190, 255)}
     for (x, y, width, height), label, level in ri_cells or []:
         color = color_map.get(level, (40, 190, 255))
@@ -257,6 +308,12 @@ def render_result_overlay(
             cv2.drawMarker(canvas, point, (255, 70, 0), cv2.MARKER_TILTED_CROSS, max(5, thickness * 4), thickness)
     if center is not None:
         cv2.drawMarker(canvas, (int(round(center[0])), int(round(center[1]))), (255, 0, 0), cv2.MARKER_CROSS, max(8, thickness * 6), thickness)
+    for index, line in enumerate(reversed(summary_lines or [])):
+        baseline_y = canvas.shape[0] - 6 - index * max(15, int(20 * scale))
+        _draw_text_inside(
+            canvas, line, 8, baseline_y, scale * 0.55,
+            (255, 255, 0), max(1, thickness),
+        )
     return canvas
 
 
@@ -268,7 +325,7 @@ def _draw_text_inside(
     font_scale: float,
     color: tuple[int, int, int],
     thickness: int,
-) -> None:
+) -> tuple[int, int, int, int]:
     """Draw one OSD line wholly inside the image, shrinking long text if needed."""
     height, width = canvas.shape[:2]
     padding = max(2, thickness + 1)
@@ -303,3 +360,34 @@ def _draw_text_inside(
         canvas, drawn_text, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
         actual_scale, color, thickness, cv2.LINE_AA,
     )
+    return (x, y - text_size[1] - padding, x + text_size[0] + padding, y + baseline + padding)
+
+
+def _draw_text_avoiding(
+    canvas: np.ndarray,
+    text: str,
+    roi: RoiData,
+    font_scale: float,
+    color: tuple[int, int, int],
+    thickness: int,
+    occupied: list[tuple[int, int, int, int]],
+) -> tuple[int, int, int, int]:
+    """Place an ROI label at the first non-overlapping candidate position."""
+    text_size, baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+    w, h = text_size[0] + 6, text_size[1] + baseline + 6
+    candidates = [
+        (roi.x, roi.y - 5),
+        (roi.x, roi.y + roi.height + text_size[1] + 5),
+        (roi.x + roi.width + 5, roi.y + text_size[1]),
+        (roi.x - w - 5, roi.y + text_size[1]),
+        (roi.x + 3, roi.y + text_size[1] + 3),
+    ]
+    height, width = canvas.shape[:2]
+    for x, baseline_y in candidates:
+        left = min(max(int(x), 2), max(2, width - w - 2))
+        top = min(max(int(baseline_y - text_size[1] - 3), 2), max(2, height - h - 2))
+        box = (left, top, left + w, top + h)
+        if not any(not (box[2] <= other[0] or box[0] >= other[2] or box[3] <= other[1] or box[1] >= other[3]) for other in occupied):
+            return _draw_text_inside(canvas, text, left, top + text_size[1] + 3, font_scale, color, thickness)
+    compact = f"R{roi.number}"
+    return _draw_text_inside(canvas, compact, roi.x + 2, roi.y + text_size[1] + 3, font_scale, color, thickness)

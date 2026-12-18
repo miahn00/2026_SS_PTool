@@ -19,7 +19,7 @@ def parse_args() -> argparse.Namespace:
         "image",
         nargs="?",
         type=Path,
-        help="CLI에서 정보를 확인할 TIFF 또는 JPEG 파일",
+        help="CLI에서 정보를 확인할 TIFF, BMP 또는 일반 영상 파일",
     )
     return parser.parse_args()
 

@@ -1,4 +1,4 @@
-"""TIFF와 JPEG 파일을 원본 NumPy 배열로 읽는다."""
+"""TIFF, BMP and common image files are decoded to original NumPy arrays."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import tifffile
 
 from .image_frame import ImageFrame
 
-SUPPORTED_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
+SUPPORTED_EXTENSIONS = {".tif", ".tiff", ".bmp", ".jpg", ".jpeg", ".png"}
 SUPPORTED_DTYPES = {np.dtype(np.uint8), np.dtype(np.uint16)}
 
 
@@ -45,13 +45,25 @@ def _load_tiff(path: Path) -> tuple[np.ndarray, int, dict[str, object]]:
             raise ImageLoadError("TIFF 파일에 영상 페이지가 없습니다.")
 
         page = tif.pages[0]
-        image = page.asarray()
         compression = getattr(page.compression, "name", str(page.compression))
         metadata: dict[str, object] = {
             "format": "TIFF",
             "compression": compression,
             "selected_page": 0,
+            "decoder": "tifffile",
         }
+        try:
+            image = page.asarray()
+        except (ValueError, KeyError, RuntimeError, ModuleNotFoundError):
+            # Pillow carries built-in decoders for common compressed TIFF
+            # variants (LZW, Deflate, PackBits and JPEG) that may otherwise
+            # require the optional imagecodecs package in tifffile.
+            image, _, pillow_metadata = _load_pillow_image(path)
+            metadata.update(pillow_metadata)
+            metadata["format"] = "TIFF"
+            metadata["compression"] = compression
+            metadata["selected_page"] = 0
+            metadata["decoder"] = "Pillow fallback"
     return image, page_count, metadata
 
 

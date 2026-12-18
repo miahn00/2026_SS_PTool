@@ -42,7 +42,7 @@ def test_main_window_starts_without_image(tmp_path) -> None:
 
     assert window._frame is None
     assert not window.viewer.has_image
-    assert window.windowTitle() == "SS Optical Performance Tool V0.1.10"
+    assert window.windowTitle() == "SS Optical Performance Tool V1.1.0"
     assert not window.live_auto_result_checkbox.isChecked()
     assert window.analysis_panel.result_table.height() >= 128
     assert window.analysis_panel.profile_plot.isHidden()
@@ -52,6 +52,9 @@ def test_main_window_starts_without_image(tmp_path) -> None:
     assert window.roi_guide_off_radio.isChecked()
     assert not window.roi_guide_on_radio.isChecked()
     assert window.viewer._roi_guide_root is None
+    assert window.viewer.minimumHeight() == 320
+    assert window.analysis_dock.minimumHeight() == 260
+    assert window.pixel_value_label.text() == "좌표: -  |  원본 밝기: -"
     assert window.slanted_edge_v002_checkbox.isChecked()
     assert not window.black_level_checkbox.isChecked()
     assert window.black_level_spin.value() == 25000
@@ -69,6 +72,47 @@ def test_main_window_starts_without_image(tmp_path) -> None:
     )
     assert settings_path.exists()
 
+    window.close()
+    app.processEvents()
+
+
+def test_pixel_hover_shows_original_brightness_in_permanent_status(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    window._frame = SimpleNamespace(
+        image=np.array([[25000, 31415], [40000, 50000]], dtype=np.uint16)
+    )
+
+    window._show_pixel(1, 0, True)
+    assert "X=1, Y=0" in window.pixel_value_label.text()
+    assert "31415" in window.pixel_value_label.text()
+
+    window._show_pixel(0, 0, False)
+    assert window.pixel_value_label.text() == "좌표: -  |  원본 밝기: -"
+    window.close()
+    app.processEvents()
+
+
+def test_usaf_roi_shows_imax_imin_preview_before_inspection(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    image = np.full((100, 120), 30000, dtype=np.uint16)
+    for left in (20, 40, 60):
+        image[20:70, left:left + 8] = 45000
+    window._frame = SimpleNamespace(image=image)
+    pixmap = QPixmap(120, 100)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 120, 100)
+    window.measurement_mode_combo.setCurrentIndex(1)
+    window.usaf_normalized_checkbox.setChecked(True)
+
+    item = window.viewer.add_roi(RoiData(1, "ROI 1", 10, 20, 70, 50))
+    app.processEvents()
+
+    assert "Imax" in item._label.text()
+    assert "Imin" in item._label.text()
+    assert "45000.0" in item._label.text()
+    assert "30000.0" in item._label.text()
     window.close()
     app.processEvents()
 
@@ -403,7 +447,7 @@ def test_viewer_limits_rois_and_clamps_position() -> None:
             RoiData(number, f"ROI {number}", number * 10, number * 10, 100, 80)
         )
 
-    with pytest.raises(ValueError, match="최대 5개"):
+    with pytest.raises(ValueError, match="Pattern ROI"):
         window.viewer.add_roi(RoiData(6, "ROI 6", 0, 0, 20, 20))
 
     item = window.viewer.selected_roi()

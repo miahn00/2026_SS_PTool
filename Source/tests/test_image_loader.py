@@ -128,8 +128,35 @@ def test_load_first_page_and_report_page_count(tmp_path) -> None:
     assert np.array_equal(frame.image, pages[0])
 
 
-def test_reject_unsupported_extension(tmp_path) -> None:
+def test_load_rgb_bmp(tmp_path) -> None:
+    source = np.zeros((9, 11, 3), dtype=np.uint8)
+    source[:, :, :] = (17, 101, 233)
     path = tmp_path / "sample.bmp"
+    Image.fromarray(source, mode="RGB").save(path)
+
+    frame = load_image(path)
+
+    assert frame.bit_depth == 8
+    assert frame.channels == 3
+    assert frame.metadata["format"] == "BMP"
+    assert np.array_equal(frame.image, source)
+
+
+def test_load_lzw_compressed_16bit_tiff_without_imagecodecs(tmp_path) -> None:
+    source = np.arange(15 * 17, dtype=np.uint16).reshape(15, 17) * 127
+    path = tmp_path / "compressed_lzw.tiff"
+    Image.fromarray(source).save(path, compression="tiff_lzw")
+
+    frame = load_image(path)
+
+    assert frame.bit_depth == 16
+    assert frame.channels == 1
+    assert frame.metadata["compression"] == "LZW"
+    assert np.array_equal(frame.image, source)
+
+
+def test_reject_unsupported_extension(tmp_path) -> None:
+    path = tmp_path / "sample.webp"
     path.write_bytes(b"not an image")
 
     with pytest.raises(ImageLoadError, match="지원하지 않는 확장자"):

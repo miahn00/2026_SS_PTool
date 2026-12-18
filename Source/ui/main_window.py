@@ -68,6 +68,11 @@ from inspection import (
     measure_grid_relative_illumination,
     evaluate_minimum_ri,
     analyze_checkerboard,
+    center_band_profile,
+    detect_three_bar_levels,
+    extract_roi,
+    measure_rois_usaf_normalized,
+    normalized_calculation_text,
 )
 from models import OpticalSettings, load_optical_settings, save_optical_settings
 from ui.analysis_panel import AnalysisPanel
@@ -151,6 +156,10 @@ class MainWindow(QMainWindow):
         self._live_analysis_future: Future | None = None
         self._live_pass_streak = 0
         self._live_auto_finalized = False
+        self._live_value_history: dict[int, deque[float]] = {}
+        self._live_value_ema: dict[int, float] = {}
+        self._live_frame_buffer: deque[np.ndarray] = deque(maxlen=5)
+        self._latest_live_measurement_image: np.ndarray | None = None
         self._black_level_samples: deque[tuple[float, int]] = deque()
         self._black_level_sampling_started: float | None = None
         self._black_level_estimated: int | None = None
@@ -174,6 +183,9 @@ class MainWindow(QMainWindow):
         self._build_content()
         self._build_analysis_dock()
         self._update_measurement_mode_ui()
+        self.pixel_value_label = QLabel("좌표: -  |  원본 밝기: -")
+        self.pixel_value_label.setMinimumWidth(260)
+        self.statusBar().addPermanentWidget(self.pixel_value_label)
         self.statusBar().showMessage(settings_notice)
 
     def _load_or_create_settings(self) -> tuple[OpticalSettings, str]:
@@ -264,7 +276,9 @@ class MainWindow(QMainWindow):
         toolbar.addStretch(1)
 
         self.viewer = ImageViewer()
-        self.viewer.setMinimumSize(640, 480)
+        # Keep the complete application usable on displays around 1024 px
+        # high; the image remains scalable inside the viewer.
+        self.viewer.setMinimumSize(480, 320)
         self.viewer.pixelHovered.connect(self._show_pixel)
         self.viewer.zoomChanged.connect(self._show_zoom)
         self.viewer.roisChanged.connect(self._update_roi_count)
@@ -348,6 +362,37 @@ class MainWindow(QMainWindow):
         black_level_layout.addWidget(self.black_level_status_label)
         self.black_level_widget = QWidget()
         self.black_level_widget.setLayout(black_level_layout)
+        self.usaf_normalized_checkbox = QCheckBox("3-Bar 정규화 검사")
+        self.usaf_normalized_checkbox.setChecked(False)
+        self.usaf_normalized_checkbox.setToolTip(
+            "별도 White/Black 기준 ROI와 중심 측정 밴드의 3-Bar 봉우리·골을 사용합니다."
+        )
+        self.usaf_normalized_checkbox.toggled.connect(self._usaf_normalized_changed)
+        self.usaf_band_width_spin = QSpinBox()
+        self.usaf_band_width_spin.setRange(1, 31)
+        self.usaf_band_width_spin.setSingleStep(2)
+        self.usaf_band_width_spin.setValue(5)
+        self.usaf_band_width_spin.setSuffix(" px")
+        self.usaf_band_width_spin.valueChanged.connect(self._refresh_usaf_guides)
+        self.usaf_pattern_button = QPushButton("선택 ROI → Pattern")
+        self.usaf_white_button = QPushButton("선택 ROI → White 기준")
+        self.usaf_black_button = QPushButton("선택 ROI → Black 기준")
+        self.usaf_pattern_button.clicked.connect(lambda: self._set_selected_roi_role("PATTERN"))
+        self.usaf_white_button.clicked.connect(lambda: self._set_selected_roi_role("WHITE_REFERENCE"))
+        self.usaf_black_button.clicked.connect(lambda: self._set_selected_roi_role("BLACK_REFERENCE"))
+        self.usaf_band_width_spin.setEnabled(False)
+        self.usaf_pattern_button.setEnabled(False)
+        self.usaf_white_button.setEnabled(False)
+        self.usaf_black_button.setEnabled(False)
+        usaf_role_layout = QVBoxLayout()
+        usaf_role_layout.setContentsMargins(0, 0, 0, 0)
+        usaf_role_layout.addWidget(self.usaf_normalized_checkbox)
+        usaf_role_layout.addWidget(self.usaf_band_width_spin)
+        usaf_role_layout.addWidget(self.usaf_pattern_button)
+        usaf_role_layout.addWidget(self.usaf_white_button)
+        usaf_role_layout.addWidget(self.usaf_black_button)
+        self.usaf_normalized_widget = QWidget()
+        self.usaf_normalized_widget.setLayout(usaf_role_layout)
         self.global_frequency_tolerance_spin = QDoubleSpinBox()
         self.global_frequency_tolerance_spin.setRange(0, 100)
         self.global_frequency_tolerance_spin.setDecimals(2)
@@ -403,6 +448,7 @@ class MainWindow(QMainWindow):
         global_form.addRow("목표 MTF @ 평가주파수 %", self.global_mtf_spin)
         global_form.addRow("Slanted Edge 계산", self.slanted_edge_v002_checkbox)
         global_form.addRow("Black Level", self.black_level_widget)
+        global_form.addRow("USAF 정규화", self.usaf_normalized_widget)
         global_form.addRow(
             "패턴 주파수 검증 허용오차 %",
             self.global_frequency_tolerance_spin,
@@ -452,7 +498,7 @@ class MainWindow(QMainWindow):
         self.analysis_dock = QDockWidget("ROI 분석", self)
         self.analysis_dock.setObjectName("roi_analysis_dock")
         self.analysis_dock.setWidget(self.analysis_panel)
-        self.analysis_dock.setMinimumHeight(430)
+        self.analysis_dock.setMinimumHeight(260)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.analysis_dock)
 
     def open_image(self) -> None:
@@ -467,7 +513,7 @@ class MainWindow(QMainWindow):
             self,
             "영상 파일 열기",
             "",
-            "영상 파일 (*.tif *.tiff *.jpg *.jpeg *.png);;TIFF (*.tif *.tiff);;JPEG (*.jpg *.jpeg);;PNG (*.png)",
+            "영상 파일 (*.tif *.tiff *.bmp *.jpg *.jpeg *.png);;TIFF (*.tif *.tiff);;BMP (*.bmp);;JPEG (*.jpg *.jpeg);;PNG (*.png)",
         )
         if not file_path:
             return
@@ -588,6 +634,13 @@ class MainWindow(QMainWindow):
             "ri_inner_fraction": 0.5,
             "distortion_model": "5th order radial with decentering",
             "black_level_correction": self._black_level_settings(),
+            "usaf_normalized_measurement": {
+                "enabled": self.usaf_normalized_checkbox.isChecked(),
+                "method": "CENTER_BAND_3BAR_NORMALIZED",
+                "center_band_width_pixels": self.usaf_band_width_spin.value(),
+                "reference_roi_method": "SEPARATE_WHITE_BLACK_ROIS",
+                "coltman_method": "FIRST_ORDER_HARMONICS_ZERO",
+            },
         }
 
     def _save_measurement(
@@ -602,6 +655,8 @@ class MainWindow(QMainWindow):
         frame_number: int | None = None,
         popup_figure=None,
         black_level: int | None = None,
+        measurement_input: np.ndarray | None = None,
+        calculation_text: str | None = None,
     ) -> Path | None:
         source_type = (
             "camera"
@@ -636,6 +691,8 @@ class MainWindow(QMainWindow):
                 source_filename=Path(source_path).name if source_path else "",
                 popup_figure=popup_figure,
                 corrected_image=corrected_image,
+                measurement_input=measurement_input,
+                calculation_text=calculation_text,
             )
         except (OSError, TypeError, ValueError) as exc:
             QMessageBox.warning(
@@ -953,15 +1010,15 @@ class MainWindow(QMainWindow):
 
     def _show_pixel(self, x: int, y: int, valid: bool) -> None:
         if not valid or self._frame is None:
+            self.pixel_value_label.setText("좌표: -  |  원본 밝기: -")
             return
         value = self._frame.image[y, x]
         if np.isscalar(value):
             value_text = str(value.item())
         else:
             value_text = ", ".join(str(item) for item in value.tolist())
-        self.statusBar().showMessage(
-            f"좌표: X={x}, Y={y}  |  원본 값: {value_text}  |  "
-            f"Zoom: {self.viewer.zoom_percent:.0f}%"
+        self.pixel_value_label.setText(
+            f"좌표: X={x}, Y={y}  |  원본 밝기: {value_text}"
         )
 
     def _clear_rois(self) -> None:
@@ -999,7 +1056,10 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
         try:
-            rois = load_rois(file_path, self._frame.width, self._frame.height)
+            rois = load_rois(
+                file_path, self._frame.width, self._frame.height,
+                maximum_count=MAXIMUM_ROI_COUNT,
+            )
             for roi in rois:
                 self._normalize_roi_defaults(roi)
             if rois:
@@ -1015,10 +1075,90 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _normalize_roi_defaults(roi: RoiData) -> None:
-        roi.name = f"ROI {roi.number}"
+        if roi.roi_role == "WHITE_REFERENCE":
+            roi.name = "White Reference"
+            roi.include_in_judgment = False
+        elif roi.roi_role == "BLACK_REFERENCE":
+            roi.name = "Black Reference"
+            roi.include_in_judgment = False
+        else:
+            roi.name = f"ROI {roi.number}"
+            roi.include_in_judgment = True
         roi.direction = "Auto"
         roi.active = True
-        roi.include_in_judgment = True
+
+    def _set_selected_roi_role(self, role: str) -> None:
+        item = self.viewer.selected_roi()
+        if item is None:
+            QMessageBox.information(self, "USAF 기준 ROI", "역할을 지정할 ROI를 선택해 주세요.")
+            return
+        rois = self.viewer.roi_data()
+        if role != "PATTERN" and any(
+            roi.roi_role == role and roi.number != item.data.number for roi in rois
+        ):
+            QMessageBox.warning(self, "USAF 기준 ROI", "해당 기준 ROI는 하나만 지정할 수 있습니다.")
+            return
+        if role == "PATTERN" and sum(
+            roi.roi_role == "PATTERN" and roi.number != item.data.number for roi in rois
+        ) >= 5:
+            QMessageBox.warning(self, "USAF Pattern ROI", "Pattern ROI는 최대 5개입니다.")
+            return
+        item.data.roi_role = role
+        self._normalize_roi_defaults(item.data)
+        item.apply_data()
+        self._update_roi_count()
+
+    def _usaf_normalized_changed(self, checked: bool) -> None:
+        self.usaf_band_width_spin.setEnabled(checked)
+        for button in (self.usaf_pattern_button, self.usaf_white_button, self.usaf_black_button):
+            button.setEnabled(checked)
+        self.viewer.clear_measurement_results()
+        self._refresh_usaf_guides()
+
+    def _refresh_usaf_guides(self, *_args) -> None:
+        if self._is_usaf_mode() and self.usaf_normalized_checkbox.isChecked():
+            directions = self._update_usaf_roi_preview()
+            self.viewer.show_usaf_center_guides(
+                self.viewer.roi_data(), self.usaf_band_width_spin.value(), directions
+            )
+        else:
+            self.viewer.clear_usaf_center_guides()
+
+    def _update_usaf_roi_preview(self) -> dict[int, str]:
+        """Show center-band Imax/Imin immediately, before full inspection."""
+        directions: dict[int, str] = {}
+        if self._frame is None:
+            return directions
+        image = self._measurement_image(self._frame.image)
+        for roi in self.viewer.roi_data():
+            if roi.roi_role != "PATTERN":
+                continue
+            try:
+                analysis = analyze_roi(image, roi)
+                if analysis.status != "READY":
+                    raise ValueError(analysis.message)
+                direction = (
+                    roi.direction
+                    if roi.direction in {"H", "V"}
+                    else analysis.detected_direction
+                )
+                profile, _ = center_band_profile(
+                    extract_roi(image, roi),
+                    direction,
+                    self.usaf_band_width_spin.value(),
+                )
+                detail = detect_three_bar_levels(profile)
+                directions[roi.number] = direction
+                self.viewer.set_roi_measurement_result(
+                    roi.number,
+                    "PREVIEW",
+                    f"Imax {detail['bright_level']:.1f}\nImin {detail['dark_level']:.1f}",
+                )
+            except ValueError:
+                self.viewer.set_roi_measurement_result(
+                    roi.number, "PREVIEW", "Imax/Imin 검출 대기"
+                )
+        return directions
 
     def _update_roi_count(self) -> None:
         rois = self.viewer.roi_data()
@@ -1030,9 +1170,12 @@ class MainWindow(QMainWindow):
             roi.usaf_group = None
             roi.usaf_element = None
         self.roi_count_label.setText(
-            f"ROI: {len(rois)} / {MAXIMUM_ROI_COUNT}"
+            f"ROI: Pattern {sum(r.roi_role == 'PATTERN' for r in rois)}/5 | "
+            f"White {sum(r.roi_role == 'WHITE_REFERENCE' for r in rois)}/1 | "
+            f"Black {sum(r.roi_role == 'BLACK_REFERENCE' for r in rois)}/1"
         )
         self.viewer.clear_measurement_results()
+        self._refresh_usaf_guides()
         if hasattr(self, "analysis_panel"):
             self.analysis_panel.clear_batch_result()
 
@@ -1185,6 +1328,9 @@ class MainWindow(QMainWindow):
             if not self._live_roi_inspection:
                 self._start_live_roi_inspection()
                 return
+            if self._latest_live_measurement_image is not None and self._frame is not None:
+                self._frame.image = np.array(self._latest_live_measurement_image, copy=True)
+                self._latest_live_image = np.array(self._latest_live_measurement_image, copy=True)
             self._stop_live_roi_inspection()
             self._freeze_latest_live_frame()
         if self._is_slanted_edge_mode():
@@ -1194,18 +1340,32 @@ class MainWindow(QMainWindow):
         image = np.array(self._frame.image, copy=True)
         black_level = self._active_black_level(image)
         measurement_image = self._measurement_image(image, black_level)
-        result = measure_rois_mtf(
-            measurement_image,
-            rois,
-            reference_frequency_lpmm=self.global_lp_spin.value(),
-            target_mtf_percent=self.global_mtf_spin.value(),
-            pixel_pitch_x_um=self._optical_settings.pixel_pitch_x_um,
-            pixel_pitch_y_um=self._optical_settings.pixel_pitch_y_um,
-            magnification=self._optical_settings.magnification,
-            pattern_frequency_tolerance_percent=(
-                self.global_frequency_tolerance_spin.value()
-            ),
-        )
+        normalized = self.usaf_normalized_checkbox.isChecked()
+        try:
+            if normalized:
+                result = measure_rois_usaf_normalized(
+                    measurement_image, rois,
+                    reference_frequency_lpmm=self.global_lp_spin.value(),
+                    target_mtf_percent=self.global_mtf_spin.value(),
+                    pixel_pitch_x_um=self._optical_settings.pixel_pitch_x_um,
+                    pixel_pitch_y_um=self._optical_settings.pixel_pitch_y_um,
+                    magnification=self._optical_settings.magnification,
+                    pattern_frequency_tolerance_percent=self.global_frequency_tolerance_spin.value(),
+                    band_width=self.usaf_band_width_spin.value(),
+                )
+            else:
+                result = measure_rois_mtf(
+                    measurement_image, [roi for roi in rois if roi.roi_role == "PATTERN"],
+                    reference_frequency_lpmm=self.global_lp_spin.value(),
+                    target_mtf_percent=self.global_mtf_spin.value(),
+                    pixel_pitch_x_um=self._optical_settings.pixel_pitch_x_um,
+                    pixel_pitch_y_um=self._optical_settings.pixel_pitch_y_um,
+                    magnification=self._optical_settings.magnification,
+                    pattern_frequency_tolerance_percent=self.global_frequency_tolerance_spin.value(),
+                )
+        except ValueError as exc:
+            QMessageBox.warning(self, "USAF 정규화 검사", str(exc))
+            return
         if self._usaf_result_dialog is not None:
             self._usaf_result_dialog.close()
         source_path = getattr(self._frame, "source_path", None)
@@ -1262,17 +1422,36 @@ class MainWindow(QMainWindow):
             status=result.overall_status,
             rois=rois,
             roi_labels=labels,
+            roi_statuses={item.roi_number: item.status for item in result.roi_results},
+            roi_directions={
+                item.roi_number: item.detected_direction
+                for item in result.roi_results
+            },
+            center_band_width=self.usaf_band_width_spin.value() if normalized else None,
+            summary_lines=(
+                [
+                    (
+                        f"R{item.roi_number}: CTF0={item.normalization_detail['reference_ctf']*100:.2f}% "
+                        f"CTFraw={item.normalization_detail['raw_ctf']*100:.2f}% "
+                        f"CTFnorm={item.normalization_detail['normalized_ctf']*100:.2f}% "
+                        f"MTF=pi/4*CTFnorm={item.normalization_detail['estimated_mtf']*100:.2f}%"
+                    )
+                    for item in result.roi_results if item.normalization_detail
+                ] if normalized else None
+            ),
         )
         self._save_measurement(
             mode="USAF 차트",
             image=image,
             result_image=result_image,
             result=result,
-            algorithm_version="usaf-ctf-v1",
+            algorithm_version="usaf-3bar-normalized-v1" if normalized else "usaf-ctf-v1",
             rois=rois,
             frame_number=int(getattr(self._frame, "frame_number", 0)),
             popup_figure=self._usaf_result_dialog.figure,
             black_level=black_level,
+            measurement_input=measurement_image if normalized else None,
+            calculation_text=normalized_calculation_text(result) if normalized else None,
         )
 
     def _start_live_roi_inspection(self) -> None:
@@ -1281,6 +1460,10 @@ class MainWindow(QMainWindow):
         self._live_roi_inspection = True
         self._live_pass_streak = 0
         self._live_auto_finalized = False
+        self._live_frame_buffer.clear()
+        self._latest_live_measurement_image = None
+        self._live_value_history.clear()
+        self._live_value_ema.clear()
         self.analyze_all_button.setText("실시간 ROI 검사 종료 및 결과 확정")
         self.analysis_panel.clear_batch_result()
         self._live_analysis_timer.start(self._camera_settings.inspection_interval_ms)
@@ -1317,6 +1500,11 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Black Level Raw 추정 중: 3초 후 측정을 시작합니다.")
             return
         image = np.array(self._latest_live_image, copy=True)
+        self._live_frame_buffer.append(image)
+        if len(self._live_frame_buffer) >= 3:
+            image = np.rint(
+                np.median(np.stack(tuple(self._live_frame_buffer), axis=0), axis=0)
+            ).astype(image.dtype)
         frame_number = self._latest_live_frame_number
         rois = self.viewer.roi_data()
         if not rois:
@@ -1331,6 +1519,8 @@ class MainWindow(QMainWindow):
             "tolerance": self.global_frequency_tolerance_spin.value(),
             "lsf": self.slanted_edge_v002_checkbox.isChecked(),
             "black_level": self._active_black_level(image),
+            "usaf_normalized": self.usaf_normalized_checkbox.isChecked(),
+            "usaf_band_width": self.usaf_band_width_spin.value(),
         }
         future = self._live_executor.submit(
             self._calculate_live_roi_values,
@@ -1360,10 +1550,21 @@ class MainWindow(QMainWindow):
                 target_mtf_percent=settings["target"],
                 apply_lsf_derivative_correction=settings["lsf"],
             )
+        elif settings.get("usaf_normalized"):
+            result = measure_rois_usaf_normalized(
+                measurement_image, rois,
+                reference_frequency_lpmm=settings["reference"],
+                target_mtf_percent=settings["target"],
+                pixel_pitch_x_um=settings["pitch_x"],
+                pixel_pitch_y_um=settings["pitch_y"],
+                magnification=settings["magnification"],
+                pattern_frequency_tolerance_percent=settings["tolerance"],
+                band_width=settings.get("usaf_band_width", 5),
+            )
         else:
             result = measure_rois_mtf(
                 measurement_image,
-                rois,
+                [roi for roi in rois if roi.roi_role == "PATTERN"],
                 reference_frequency_lpmm=settings["reference"],
                 target_mtf_percent=settings["target"],
                 pixel_pitch_x_um=settings["pitch_x"],
@@ -1393,6 +1594,8 @@ class MainWindow(QMainWindow):
         if not self._live_roi_inspection:
             return
         result = outcome["result"] if isinstance(outcome, dict) else outcome
+        if isinstance(outcome, dict):
+            self._latest_live_measurement_image = np.array(outcome["image"], copy=True)
         for item in result.roi_results:
             if hasattr(item, "result"):
                 evaluation = item.result.evaluation
@@ -1513,6 +1716,9 @@ class MainWindow(QMainWindow):
         )
         self.global_form.setRowVisible(self.black_level_widget, mtf_mode)
         self.global_form.setRowVisible(
+            self.usaf_normalized_widget, not slanted_edge and mtf_mode
+        )
+        self.global_form.setRowVisible(
             self.global_frequency_tolerance_spin,
             not slanted_edge and mtf_mode,
         )
@@ -1530,6 +1736,7 @@ class MainWindow(QMainWindow):
         self.clear_roi_button.setVisible(roi_mode)
         self.save_roi_button.setVisible(roi_mode)
         self.load_roi_button.setVisible(roi_mode)
+        self._refresh_usaf_guides()
 
     def _analyze_distortion(self) -> None:
         assert self._frame is not None
