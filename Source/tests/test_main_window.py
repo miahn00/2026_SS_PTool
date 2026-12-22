@@ -7,12 +7,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
 from PySide6.QtGui import QPixmap
 import pytest
 import numpy as np
+import tifffile
 
 from imaging.roi import RoiData
+from imaging.measurement_archive import save_measurement_archive
 from camera import CameraConnectionSettings
 from camera.camera_link_client import default_cam_file
 from ui import MainWindow
@@ -76,6 +78,65 @@ def test_main_window_starts_without_image(tmp_path) -> None:
     app.processEvents()
 
 
+def test_repeated_file_open_clears_pending_roi_refresh_safely(
+    tmp_path, monkeypatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    first = tmp_path / "first.tiff"
+    second = tmp_path / "second.tiff"
+    tifffile.imwrite(first, np.full((96, 128), 12000, dtype=np.uint16))
+    tifffile.imwrite(second, np.full((80, 100), 34000, dtype=np.uint16))
+    paths = iter([str(first), str(second)] * 10)
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileName",
+        lambda *args, **kwargs: (next(paths), ""),
+    )
+    window = MainWindow(tmp_path / "optical_settings.json")
+    window.measurement_mode_combo.setCurrentText("USAF 차트")
+    window.usaf_normalized_checkbox.setChecked(True)
+
+    for sequence in range(20):
+        if window.viewer.has_image:
+            window.viewer.add_roi(
+                RoiData(
+                    1, "ROI 1", 10, 10, 30, 8,
+                    direction="V", geometry_type="LINE",
+                )
+            )
+        window.open_image()
+        app.processEvents()
+        assert window.viewer.roi_data() == []
+        assert window._frame is not None
+        assert window._frame.width == (128 if sequence % 2 == 0 else 100)
+
+    window.close()
+    app.processEvents()
+
+
+def test_file_open_is_blocked_while_distortion_worker_is_active(
+    tmp_path, monkeypatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    window._distortion_thread = object()  # active-state sentinel
+    dialog_called = False
+
+    def unexpected_dialog(*args, **kwargs):
+        nonlocal dialog_called
+        dialog_called = True
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", unexpected_dialog)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+
+    window.open_image()
+
+    assert not dialog_called
+    window._distortion_thread = None
+    window.close()
+    app.processEvents()
+
+
 def test_pixel_hover_shows_original_brightness_in_permanent_status(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
     window = MainWindow(tmp_path / "optical_settings.json")
@@ -113,6 +174,197 @@ def test_usaf_roi_shows_imax_imin_preview_before_inspection(tmp_path) -> None:
     assert "Imin" in item._label.text()
     assert "45000.0" in item._label.text()
     assert "30000.0" in item._label.text()
+    window.close()
+    app.processEvents()
+
+
+def test_normalized_usaf_line_geometry_snaps_and_sets_bar_direction(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    pixmap = QPixmap(160, 120)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 160, 120)
+    window.measurement_mode_combo.setCurrentIndex(1)
+    window.usaf_normalized_checkbox.setChecked(True)
+
+    horizontal = window.viewer._line_geometry((20, 40), (100, 47))
+    vertical = window.viewer._line_geometry((80, 20), (74, 100))
+
+    assert window.viewer._usaf_line_mode
+    assert horizontal[2] == 81 and horizontal[3] >= 8
+    assert horizontal[4] == "V"  # horizontal sample line crosses vertical bars
+    assert vertical[2] >= 8 and vertical[3] == 81
+    assert vertical[4] == "H"  # vertical sample line crosses horizontal bars
+    window.close()
+    app.processEvents()
+
+
+def test_normalized_reference_role_uses_rectangle_on_next_drag(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    pixmap = QPixmap(160, 120)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 160, 120)
+    window.measurement_mode_combo.setCurrentIndex(1)
+    window.usaf_normalized_checkbox.setChecked(True)
+
+    window.viewer.set_next_roi_role("WHITE_REFERENCE")
+
+    assert window.viewer._next_roi_role == "WHITE_REFERENCE"
+    assert window.viewer._usaf_line_mode
+    # Reference dragging follows the normal rectangle path, not line snapping.
+    assert window.viewer._drag_geometry((10, 10), (40, 35)) == (10, 10, 31, 26)
+    window.close()
+    app.processEvents()
+
+
+def test_reference_button_does_not_convert_pattern_line(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    pixmap = QPixmap(160, 120)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 160, 120)
+    window.measurement_mode_combo.setCurrentIndex(1)
+    window.usaf_normalized_checkbox.setChecked(True)
+    item = window.viewer.add_roi(
+        RoiData(
+            1, "ROI 1", 20, 40, 80, 8,
+            direction="V", geometry_type="LINE",
+        )
+    )
+
+    window._set_selected_roi_role("WHITE_REFERENCE")
+
+    assert item.data.roi_role == "PATTERN"
+    assert item.data.geometry_type == "LINE"
+    assert window.viewer._next_roi_role == "WHITE_REFERENCE"
+    assert window.viewer.selected_roi() is None
+    window.close()
+    app.processEvents()
+
+
+def test_standard_usaf_roi_previews_levels_and_refreshes_black_level(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    image = np.full((100, 120), 30000, dtype=np.uint16)
+    for left in (20, 40, 60):
+        image[20:70, left:left + 8] = 45000
+    window._frame = SimpleNamespace(image=image, source_type="file")
+    pixmap = QPixmap(120, 100)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 120, 100)
+    window.measurement_mode_combo.setCurrentIndex(1)
+    assert not window.usaf_normalized_checkbox.isChecked()
+
+    item = window.viewer.add_roi(RoiData(1, "ROI 1", 10, 20, 70, 50))
+    app.processEvents()
+    assert "Imax 45000.0" in item._label.text()
+    assert "Imin 30000.0" in item._label.text()
+
+    window._set_black_level_controls(True, 10000)
+    app.processEvents()
+    assert "Imax 35000.0" in item._label.text()
+    assert "Imin 20000.0" in item._label.text()
+    window.close()
+    app.processEvents()
+
+
+def test_live_usaf_preview_updates_from_new_camera_frame(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    first = np.full((100, 120), 30000, dtype=np.uint16)
+    for left in (20, 40, 60):
+        first[20:70, left:left + 8] = 45000
+    window.measurement_mode_combo.setCurrentIndex(1)
+    window._set_live_frame(first, 1, 30.0, "ACTIVE", True)
+    item = window.viewer.add_roi(RoiData(1, "ROI 1", 10, 20, 70, 50))
+    app.processEvents()
+    assert "Imax 45000.0" in item._label.text()
+
+    second = np.full((100, 120), 31000, dtype=np.uint16)
+    for left in (20, 40, 60):
+        second[20:70, left:left + 8] = 47000
+    window._set_live_frame(second, 2, 30.0, "ACTIVE", False)
+    QTest.qWait(250)
+    app.processEvents()
+    assert "Imax 47000.0" in item._label.text()
+    assert "Imin 31000.0" in item._label.text()
+    window.close()
+    app.processEvents()
+
+
+def test_measurement_data_restores_normalized_settings_and_exact_input(
+    tmp_path, monkeypatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    original = np.full((80, 120), 30000, dtype=np.uint16)
+    measured = np.full((80, 120), 31500, dtype=np.uint16)
+    rendered = np.zeros((80, 120, 3), dtype=np.uint8)
+    rois = [
+        RoiData(1, "ROI 1", 10, 10, 40, 40, roi_role="PATTERN"),
+        RoiData(2, "White Reference", 55, 10, 20, 20,
+                include_in_judgment=False, roi_role="WHITE_REFERENCE"),
+        RoiData(3, "Black Reference", 80, 10, 20, 20,
+                include_in_judgment=False, roi_role="BLACK_REFERENCE"),
+    ]
+    archive = save_measurement_archive(
+        tmp_path,
+        mode="USAF 차트",
+        image=original,
+        measurement_input=measured,
+        result_image=rendered,
+        result={"overall_status": "PASS"},
+        settings={
+            "algorithm_version": "usaf-3bar-normalized-v1",
+            "usaf_normalized_measurement": {
+                "enabled": True,
+                "center_band_width_pixels": 9,
+            },
+        },
+        rois=rois,
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: (str(archive / "measurement.json"), ""),
+    )
+    window = MainWindow(tmp_path / "optical_settings.json")
+
+    window.open_measurement_data()
+    app.processEvents()
+
+    assert np.array_equal(window._frame.image, measured)
+    assert window.usaf_normalized_checkbox.isChecked()
+    assert window.usaf_band_width_spin.value() == 9
+    assert [roi.roi_role for roi in window.viewer.roi_data()] == [
+        "PATTERN", "WHITE_REFERENCE", "BLACK_REFERENCE"
+    ]
+    window.close()
+    app.processEvents()
+
+
+def test_normalized_roi_delete_and_mode_changes_are_stable(tmp_path) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    image = np.full((100, 140), 30000, dtype=np.uint16)
+    window._frame = SimpleNamespace(image=image)
+    pixmap = QPixmap(140, 100)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 140, 100)
+    window.measurement_mode_combo.setCurrentIndex(1)
+    window.usaf_normalized_checkbox.setChecked(True)
+
+    for sequence in range(20):
+        window.viewer.add_roi(
+            RoiData(1, "ROI 1", 10 + sequence % 3, 10, 40, 40)
+        )
+        app.processEvents()
+        assert window.viewer.delete_selected_roi()
+        window.measurement_mode_combo.setCurrentIndex(sequence % 4)
+        window.measurement_mode_combo.setCurrentIndex(1)
+        app.processEvents()
+
+    assert window.viewer.roi_data() == []
     window.close()
     app.processEvents()
 

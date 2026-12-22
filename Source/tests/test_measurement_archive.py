@@ -46,6 +46,28 @@ def test_archive_preserves_original_pixels_and_links_files(tmp_path) -> None:
     assert image_path == archive / "original.tiff"
 
 
+def test_manifest_can_select_exact_measurement_input(tmp_path) -> None:
+    original = np.full((32, 40), 31000, dtype=np.uint16)
+    measured = np.full((32, 40), 32000, dtype=np.uint16)
+    rendered = np.zeros((32, 40, 3), dtype=np.uint8)
+    archive = save_measurement_archive(
+        tmp_path,
+        mode="USAF 차트",
+        image=original,
+        measurement_input=measured,
+        result_image=rendered,
+        result={"status": "PASS"},
+        settings={"algorithm_version": "usaf-3bar-normalized-v1"},
+    )
+
+    _, selected = load_measurement_manifest(
+        archive / "measurement.json", prefer_measurement_input=True
+    )
+
+    assert selected == archive / "measurement_input.tiff"
+    assert np.array_equal(tifffile.imread(selected), measured)
+
+
 def test_archive_uses_unique_measurement_folders(tmp_path) -> None:
     image = np.ones((32, 32), dtype=np.uint8)
     rendered = np.repeat(image[..., None], 3, axis=2)

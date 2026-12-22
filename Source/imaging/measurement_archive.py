@@ -213,18 +213,25 @@ def save_measurement_archive(
     return archive
 
 
-def load_measurement_manifest(path: str | Path) -> tuple[dict[str, Any], Path]:
-    """Load and validate an archive manifest and its unmodified source TIFF."""
+def load_measurement_manifest(
+    path: str | Path, *, prefer_measurement_input: bool = False
+) -> tuple[dict[str, Any], Path]:
+    """Load an archive and select the exact reproducible measurement input."""
     manifest_path = Path(path).resolve()
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         image_info = payload["image"]
-        image_path = manifest_path.parent / image_info["filename"]
+        image_filename = image_info["filename"]
+        hash_key = "sha256"
+        if prefer_measurement_input and image_info.get("measurement_input_filename"):
+            image_filename = image_info["measurement_input_filename"]
+            hash_key = "measurement_input_sha256"
+        image_path = manifest_path.parent / image_filename
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError("올바른 측정 데이터 JSON 파일이 아닙니다.") from exc
     if not image_path.is_file():
         raise ValueError(f"측정 원본 TIFF를 찾을 수 없습니다: {image_path}")
-    expected = str(image_info.get("sha256", ""))
+    expected = str(image_info.get(hash_key, ""))
     if expected and _sha256(image_path) != expected:
         raise ValueError("원본 TIFF의 무결성 검증(SHA-256)에 실패했습니다.")
     return payload, image_path

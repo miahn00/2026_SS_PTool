@@ -31,6 +31,7 @@ class RoiData:
     direction: str = "Auto"
     include_in_judgment: bool = True
     roi_role: str = "PATTERN"
+    geometry_type: str = "RECT"
 
     def validate(self, image_width: int, image_height: int) -> None:
         if self.number < 1:
@@ -56,6 +57,8 @@ class RoiData:
 
         if self.roi_role not in {"PATTERN", "WHITE_REFERENCE", "BLACK_REFERENCE"}:
             raise ValueError("ROI role must be PATTERN, WHITE_REFERENCE, or BLACK_REFERENCE.")
+        if self.geometry_type not in {"RECT", "LINE"}:
+            raise ValueError("ROI geometry_type must be RECT or LINE.")
 
     def to_dict(self) -> dict[str, int | str | bool]:
         return asdict(self)
@@ -98,6 +101,7 @@ class RoiData:
             direction=str(value.get("direction", "Auto")),
             include_in_judgment=bool(value.get("include_in_judgment", True)),
             roi_role=str(value.get("roi_role", "PATTERN")),
+            geometry_type=str(value.get("geometry_type", "RECT")),
         )
 
 

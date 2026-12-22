@@ -10,7 +10,7 @@ import time
 
 import numpy as np
 from app_version import APP_VERSION_TEXT
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -68,6 +68,7 @@ from inspection import (
     measure_grid_relative_illumination,
     evaluate_minimum_ri,
     analyze_checkerboard,
+    calculate_ctf,
     center_band_profile,
     detect_three_bar_levels,
     extract_roi,
@@ -171,6 +172,9 @@ class MainWindow(QMainWindow):
         self._live_signals.failed.connect(self._show_live_roi_error)
         self._live_analysis_timer = QTimer(self)
         self._live_analysis_timer.timeout.connect(self._schedule_live_roi_analysis)
+        self._roi_refresh_timer = QTimer(self)
+        self._roi_refresh_timer.setSingleShot(True)
+        self._roi_refresh_timer.timeout.connect(self._refresh_usaf_guides)
         self._measurement_archive_root = (
             self._optical_settings_path.parent / "measurement_results"
         )
@@ -509,6 +513,13 @@ class MainWindow(QMainWindow):
                 "실시간 연결을 해제한 후 영상 파일을 열어 주세요.",
             )
             return
+        if self._distortion_thread is not None:
+            QMessageBox.information(
+                self,
+                "영상 파일 열기",
+                "Distortion 분석이 진행 중입니다. 분석 완료 후 다른 파일을 열어 주세요.",
+            )
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "영상 파일 열기",
@@ -527,9 +538,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("영상 파일을 열지 못했습니다.")
             return
 
+        viewer_blocker = self._prepare_for_file_replacement()
         self._frame = frame
         self._set_window_controls(frame)
         self._set_pixmap(pixmap)
+        del viewer_blocker
+        self._update_roi_count()
         self._update_info(frame)
         if self.black_level_checkbox.isChecked():
             self._set_file_black_level_recommendation(frame.image)
@@ -544,6 +558,13 @@ class MainWindow(QMainWindow):
                 "실시간 연결을 해제한 후 측정 데이터를 불러와 주세요.",
             )
             return
+        if self._distortion_thread is not None:
+            QMessageBox.information(
+                self,
+                "측정 데이터 불러오기",
+                "Distortion 분석이 진행 중입니다. 분석 완료 후 데이터를 불러와 주세요.",
+            )
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "측정 데이터 불러오기",
@@ -553,7 +574,9 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
         try:
-            payload, image_path = load_measurement_manifest(file_path)
+            payload, image_path = load_measurement_manifest(
+                file_path, prefer_measurement_input=True
+            )
             frame = load_image(image_path)
             display = to_display_uint8(frame.image)
             mode = str(payload.get("measurement_mode", "Slanted Edge"))
@@ -569,9 +592,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "측정 데이터 불러오기 오류", str(exc))
             return
 
+        viewer_blocker = self._prepare_for_file_replacement()
         self._frame = frame
         self._set_window_controls(frame)
         self._set_pixmap(self._make_pixmap(display))
+        del viewer_blocker
         self._update_info(frame)
         self.measurement_mode_combo.setCurrentText(mode)
         for key in ("pixel_pitch_x_um", "pixel_pitch_y_um", "magnification"):
@@ -607,6 +632,18 @@ class MainWindow(QMainWindow):
             self._update_black_level_status()
         else:
             self._set_black_level_controls(False, DEFAULT_BLACK_LEVEL)
+        normalized_settings = settings.get("usaf_normalized_measurement", {})
+        normalized_enabled = False
+        if isinstance(normalized_settings, dict):
+            normalized_enabled = bool(normalized_settings.get("enabled", False))
+            band_width = normalized_settings.get("center_band_width_pixels")
+            if band_width is not None:
+                self.usaf_band_width_spin.setValue(int(band_width))
+        if str(payload.get("algorithm_version", "")).startswith(
+            "usaf-3bar-normalized"
+        ):
+            normalized_enabled = True
+        self.usaf_normalized_checkbox.setChecked(normalized_enabled)
         if rois and mode not in {"RI", "Distortion"}:
             self.viewer.replace_rois(rois)
         self.statusBar().showMessage(
@@ -795,6 +832,7 @@ class MainWindow(QMainWindow):
         self._set_pixmap(self._make_pixmap(display), reset_view=reset_view)
         if reset_view:
             self._update_info(self._frame)
+        self._schedule_roi_refresh(200)
 
     def _resume_live_display(self) -> None:
         self._live_display_frozen = False
@@ -855,6 +893,38 @@ class MainWindow(QMainWindow):
         self.maximum_spin.setEnabled(True)
         self._updating_window_controls = False
 
+    def _prepare_for_file_replacement(self) -> QSignalBlocker:
+        """Quiesce UI objects that may still reference the previous frame."""
+        self._roi_refresh_timer.stop()
+        self._live_analysis_timer.stop()
+        self._live_pass_streak = 0
+        self._live_auto_finalized = False
+        self._live_value_history.clear()
+        self._live_value_ema.clear()
+        self._latest_live_measurement_image = None
+        self.viewer.clear_usaf_center_guides()
+        self.viewer.clear_ri_grid()
+        for attribute in (
+            "_usaf_result_dialog",
+            "_slanted_edge_curve_dialog",
+            "_ri_contour_dialog",
+            "_distortion_result_dialog",
+        ):
+            dialog = getattr(self, attribute)
+            if dialog is not None:
+                dialog.close()
+                setattr(self, attribute, None)
+        if hasattr(self, "analysis_panel"):
+            self.analysis_panel.clear_batch_result()
+
+        # set_image() clears old graphics items.  Suppress their change signals
+        # during the transition so a zero-delay guide refresh cannot run against
+        # a half-replaced scene/frame.
+        blocker = QSignalBlocker(self.viewer)
+        self.viewer.clear_measurement_results()
+        self.viewer.clear_rois()
+        return blocker
+
     def _set_pixmap(self, pixmap: QPixmap, *, reset_view: bool = True) -> None:
         self._pixmap = pixmap
         if self._frame is None:
@@ -901,8 +971,10 @@ class MainWindow(QMainWindow):
         self._black_level_sampling_started = None
         self._black_level_estimated = None
         self._black_level_user_modified = False
+        self._schedule_roi_refresh()
         if not checked:
             self._update_black_level_status()
+            self._schedule_roi_refresh()
             return
         if self._frame is not None and self._frame.source_type != "camera":
             self._set_file_black_level_recommendation(self._frame.image)
@@ -913,6 +985,7 @@ class MainWindow(QMainWindow):
         if not self._updating_black_level:
             self._black_level_user_modified = True
         self._update_black_level_status()
+        self._schedule_roi_refresh()
 
     def _set_file_black_level_recommendation(self, image: np.ndarray) -> None:
         if image.dtype != np.uint16:
@@ -1084,13 +1157,42 @@ class MainWindow(QMainWindow):
         else:
             roi.name = f"ROI {roi.number}"
             roi.include_in_judgment = True
-        roi.direction = "Auto"
+        is_line_pattern = (
+            roi.roi_role == "PATTERN"
+            and roi.geometry_type == "LINE"
+            and roi.direction in {"H", "V"}
+        )
+        if not is_line_pattern:
+            roi.direction = "Auto"
         roi.active = True
 
     def _set_selected_roi_role(self, role: str) -> None:
         item = self.viewer.selected_roi()
+        if (
+            item is not None
+            and self.usaf_normalized_checkbox.isChecked()
+            and role in {"WHITE_REFERENCE", "BLACK_REFERENCE"}
+            and item.data.geometry_type == "LINE"
+        ):
+            # A pattern line must not silently become a very narrow reference
+            # region.  Keep it and arm the requested rectangular reference tool.
+            item.setSelected(False)
+            self.viewer.set_next_roi_role(role)
+            role_name = "White Reference" if role == "WHITE_REFERENCE" else "Black Reference"
+            self.statusBar().showMessage(
+                f"{role_name} 사각 ROI를 새로 드래그하세요."
+            )
+            return
         if item is None:
-            QMessageBox.information(self, "USAF 기준 ROI", "역할을 지정할 ROI를 선택해 주세요.")
+            self.viewer.set_next_roi_role(role)
+            role_name = {
+                "PATTERN": "Pattern Line",
+                "WHITE_REFERENCE": "White Reference 사각 ROI",
+                "BLACK_REFERENCE": "Black Reference 사각 ROI",
+            }[role]
+            self.statusBar().showMessage(
+                f"다음 측정 영역: {role_name}을(를) 드래그하세요."
+            )
             return
         rois = self.viewer.roi_data()
         if role != "PATTERN" and any(
@@ -1104,6 +1206,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "USAF Pattern ROI", "Pattern ROI는 최대 5개입니다.")
             return
         item.data.roi_role = role
+        if role != "PATTERN":
+            item.data.geometry_type = "RECT"
         self._normalize_roi_defaults(item.data)
         item.apply_data()
         self._update_roi_count()
@@ -1113,23 +1217,52 @@ class MainWindow(QMainWindow):
         for button in (self.usaf_pattern_button, self.usaf_white_button, self.usaf_black_button):
             button.setEnabled(checked)
         self.viewer.clear_measurement_results()
+        self.viewer.set_usaf_line_mode(
+            checked and self._is_usaf_mode(), self.usaf_band_width_spin.value()
+        )
+        if checked:
+            self.roi_help_label.setText(
+                "Pattern: 가로/세로 선 드래그 (최소 12 px) | White/Black: 기존 사각 ROI 선택 후 역할 지정"
+            )
         self._refresh_usaf_guides()
 
     def _refresh_usaf_guides(self, *_args) -> None:
-        if self._is_usaf_mode() and self.usaf_normalized_checkbox.isChecked():
+        self.viewer.set_usaf_line_mode(
+            self._is_usaf_mode() and self.usaf_normalized_checkbox.isChecked(),
+            self.usaf_band_width_spin.value(),
+        )
+        if self._is_usaf_mode():
             directions = self._update_usaf_roi_preview()
-            self.viewer.show_usaf_center_guides(
-                self.viewer.roi_data(), self.usaf_band_width_spin.value(), directions
-            )
+            if self.usaf_normalized_checkbox.isChecked():
+                self.viewer.show_usaf_center_guides(
+                    self.viewer.roi_data(), self.usaf_band_width_spin.value(), directions
+                )
+            else:
+                self.viewer.clear_usaf_center_guides()
         else:
             self.viewer.clear_usaf_center_guides()
+
+    def _schedule_roi_refresh(self, delay_ms: int = 0) -> None:
+        """Coalesce previews without starving updates during live frames."""
+        delay_ms = max(0, int(delay_ms))
+        if not self._roi_refresh_timer.isActive():
+            self._roi_refresh_timer.start(delay_ms)
+        elif delay_ms == 0 and self._roi_refresh_timer.remainingTime() > 0:
+            self._roi_refresh_timer.start(0)
 
     def _update_usaf_roi_preview(self) -> dict[int, str]:
         """Show center-band Imax/Imin immediately, before full inspection."""
         directions: dict[int, str] = {}
         if self._frame is None:
             return directions
-        image = self._measurement_image(self._frame.image)
+        source = self._frame.image
+        if (
+            getattr(self._frame, "source_type", "file") == "camera"
+            and self._latest_live_measurement_image is not None
+        ):
+            source = self._latest_live_measurement_image
+        image = self._measurement_image(source)
+        normalized = self.usaf_normalized_checkbox.isChecked()
         for roi in self.viewer.roi_data():
             if roi.roi_role != "PATTERN":
                 continue
@@ -1142,17 +1275,23 @@ class MainWindow(QMainWindow):
                     if roi.direction in {"H", "V"}
                     else analysis.detected_direction
                 )
-                profile, _ = center_band_profile(
-                    extract_roi(image, roi),
-                    direction,
-                    self.usaf_band_width_spin.value(),
-                )
-                detail = detect_three_bar_levels(profile)
                 directions[roi.number] = direction
+                if normalized:
+                    profile, _ = center_band_profile(
+                        extract_roi(image, roi),
+                        direction,
+                        self.usaf_band_width_spin.value(),
+                    )
+                    detail = detect_three_bar_levels(profile)
+                    text = (
+                        f"Imax {detail['bright_level']:.1f}\n"
+                        f"Imin {detail['dark_level']:.1f}"
+                    )
+                else:
+                    bright, dark, _, _ = calculate_ctf(analysis.raw_profile)
+                    text = f"Imax {bright:.1f}\nImin {dark:.1f}"
                 self.viewer.set_roi_measurement_result(
-                    roi.number,
-                    "PREVIEW",
-                    f"Imax {detail['bright_level']:.1f}\nImin {detail['dark_level']:.1f}",
+                    roi.number, "PREVIEW", text,
                 )
             except ValueError:
                 self.viewer.set_roi_measurement_result(
@@ -1175,7 +1314,10 @@ class MainWindow(QMainWindow):
             f"Black {sum(r.roi_role == 'BLACK_REFERENCE' for r in rois)}/1"
         )
         self.viewer.clear_measurement_results()
-        self._refresh_usaf_guides()
+        # ROI deletion/resizing is delivered from a QGraphicsScene event.
+        # Rebuild guide items after that event returns to avoid deleting and
+        # recreating native graphics objects re-entrantly.
+        self._schedule_roi_refresh()
         if hasattr(self, "analysis_panel"):
             self.analysis_panel.clear_batch_result()
 
@@ -1686,6 +1828,8 @@ class MainWindow(QMainWindow):
 
     def _measurement_mode_changed(self, *_args) -> None:
         self._stop_live_roi_inspection()
+        self._roi_refresh_timer.stop()
+        self.viewer.clear_usaf_center_guides()
         slanted_edge = self._is_slanted_edge_mode()
         ri_mode = self._is_ri_mode()
         distortion_mode = self._is_distortion_mode()
@@ -1707,6 +1851,10 @@ class MainWindow(QMainWindow):
         mtf_mode = not (ri_mode or distortion_mode)
         self.viewer.set_automatic_minimum_roi_size(
             SLANTED_EDGE_MINIMUM_ROI_SIZE if slanted_edge else None
+        )
+        self.viewer.set_usaf_line_mode(
+            self._is_usaf_mode() and self.usaf_normalized_checkbox.isChecked(),
+            self.usaf_band_width_spin.value(),
         )
         self.live_auto_result_checkbox.setVisible(slanted_edge)
         self.global_form.setRowVisible(self.global_lp_spin, mtf_mode)

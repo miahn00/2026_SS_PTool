@@ -59,6 +59,9 @@ class ImageViewer(QGraphicsView):
         self._draw_start: tuple[int, int] | None = None
         self._draw_preview: QGraphicsRectItem | None = None
         self._automatic_minimum_roi_size: int | None = None
+        self._usaf_line_mode = False
+        self._usaf_line_band_width = 5
+        self._next_roi_role = "PATTERN"
         self.setBackgroundBrush(Qt.GlobalColor.black)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -225,6 +228,47 @@ class ImageViewer(QGraphicsView):
         for item in self._roi_items:
             item.set_minimum_size(minimum)
 
+    def set_usaf_line_mode(self, enabled: bool, band_width: int = 5) -> None:
+        """Draw normalized USAF pattern measurements as axis-aligned lines.
+
+        A line is stored as a narrow rectangular sampling band so archived ROI
+        coordinates and the existing measurement pipeline remain reproducible.
+        White/Black reference regions continue to use ordinary rectangles.
+        """
+        self._cancel_drawing()
+        self._usaf_line_mode = bool(enabled)
+        self._usaf_line_band_width = max(1, int(band_width))
+
+    def set_next_roi_role(self, role: str) -> None:
+        """Choose the role and shape used by the next drag operation."""
+        if role not in {"PATTERN", "WHITE_REFERENCE", "BLACK_REFERENCE"}:
+            raise ValueError(f"Unsupported ROI role: {role}")
+        self._next_roi_role = role
+
+    def _line_geometry(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+    ) -> tuple[int, int, int, int, str]:
+        """Return a bounded horizontal/vertical sampling band and bar direction."""
+        start_x, start_y = start
+        end_x, end_y = end
+        horizontal = abs(end_x - start_x) >= abs(end_y - start_y)
+        thickness = min(
+            8 if min(self._image_width, self._image_height) >= 8 else 1,
+            min(self._image_width, self._image_height),
+        )
+        thickness = max(thickness, min(self._usaf_line_band_width, min(self._image_width, self._image_height)))
+        if horizontal:
+            left = min(start_x, end_x)
+            width = abs(end_x - start_x) + 1
+            top = min(max(start_y - thickness // 2, 0), self._image_height - thickness)
+            return left, top, width, thickness, "V"
+        top = min(start_y, end_y)
+        height = abs(end_y - start_y) + 1
+        left = min(max(start_x - thickness // 2, 0), self._image_width - thickness)
+        return left, top, thickness, height, "H"
+
     def _drag_geometry(
         self,
         start: tuple[int, int],
@@ -258,10 +302,11 @@ class ImageViewer(QGraphicsView):
         item = self.selected_roi()
         if item is None:
             return False
+        item.setSelected(False)
+        self.roiSelected.emit(None)
         self._scene.removeItem(item)
         self._roi_items.remove(item)
         self.roisChanged.emit()
-        self.roiSelected.emit(None)
         return True
 
     def clear_rois(self) -> None:
@@ -434,9 +479,12 @@ class ImageViewer(QGraphicsView):
         else:
             self.pixelHovered.emit(position[0], position[1], True)
         if self._draw_start is not None and position is not None:
-            left, top, width, height = self._drag_geometry(
-                self._draw_start, position
-            )
+            if self._usaf_line_mode and self._next_roi_role == "PATTERN":
+                left, top, width, height, _ = self._line_geometry(self._draw_start, position)
+            else:
+                left, top, width, height = self._drag_geometry(
+                    self._draw_start, position
+                )
             if self._draw_preview is not None:
                 self._draw_preview.setRect(left, top, width, height)
             event.accept()
@@ -449,7 +497,14 @@ class ImageViewer(QGraphicsView):
             and self.has_image
             and self._roi_drawing_enabled
             and len(self._roi_items) < MAXIMUM_ROI_COUNT
-            and sum(item.data.roi_role == "PATTERN" for item in self._roi_items) < 5
+            and (
+                self._next_roi_role != "PATTERN"
+                or sum(item.data.roi_role == "PATTERN" for item in self._roi_items) < 5
+            )
+            and not (
+                self._next_roi_role in {"WHITE_REFERENCE", "BLACK_REFERENCE"}
+                and any(item.data.roi_role == self._next_roi_role for item in self._roi_items)
+            )
             and not self._roi_at(event.position().toPoint())
         ):
             position = self.image_position(event.position().toPoint())
@@ -477,7 +532,14 @@ class ImageViewer(QGraphicsView):
                 self._draw_preview = None
             self._draw_start = None
             if position is not None:
-                if self._automatic_minimum_roi_size is not None:
+                if self._usaf_line_mode and self._next_roi_role == "PATTERN":
+                    left, top, width, height, direction = self._line_geometry(start, position)
+                    number = self._next_roi_number()
+                    roi = RoiData(
+                        number, f"ROI {number}", left, top, width, height,
+                        direction=direction, geometry_type="LINE",
+                    )
+                elif self._automatic_minimum_roi_size is not None:
                     left, top, width, height = self._drag_geometry(start, position)
                     number = self._next_roi_number()
                     roi = RoiData(
@@ -498,9 +560,24 @@ class ImageViewer(QGraphicsView):
                         self._image_width,
                         self._image_height,
                     )
-                minimum = self._automatic_minimum_roi_size or 4
-                if roi.width >= minimum and roi.height >= minimum:
+                roi.roi_role = self._next_roi_role
+                if roi.roi_role != "PATTERN":
+                    roi.geometry_type = "RECT"
+                if roi.roi_role == "WHITE_REFERENCE":
+                    roi.name = "White Reference"
+                    roi.include_in_judgment = False
+                elif roi.roi_role == "BLACK_REFERENCE":
+                    roi.name = "Black Reference"
+                    roi.include_in_judgment = False
+                if self._usaf_line_mode and roi.roi_role == "PATTERN":
+                    profile_length = roi.width if roi.direction == "V" else roi.height
+                    valid = profile_length >= 12
+                else:
+                    minimum = self._automatic_minimum_roi_size or 4
+                    valid = roi.width >= minimum and roi.height >= minimum
+                if valid:
                     self.add_roi(roi)
+                    self._next_roi_role = "PATTERN"
             event.accept()
             return
         super().mouseReleaseEvent(event)
