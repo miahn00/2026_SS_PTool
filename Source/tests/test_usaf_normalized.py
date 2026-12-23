@@ -9,6 +9,7 @@ from imaging.roi import RoiData
 from inspection.usaf_normalized import (
     center_band_profiles,
     detect_three_bar_levels,
+    measure_references,
     measure_rois_usaf_normalized,
     normalized_calculation_text,
 )
@@ -53,6 +54,19 @@ def test_normalized_three_bar_uses_separate_references() -> None:
     assert min(point["value"] for point in detail["valley_points"]) == 30000
     assert detail["selected_imax_point"]["value"] == 40000
     assert detail["selected_imin_point"]["value"] == 30000
+
+
+def test_nonuniform_reference_is_reported_as_warning_without_aborting() -> None:
+    image, rois = _sample()
+    black_roi = rois[2]
+    image[black_roi.y:black_roi.y + black_roi.height, black_roi.x:black_roi.x + 20] = 10000
+    image[black_roi.y:black_roi.y + black_roi.height, black_roi.x + 20:black_roi.x + black_roi.width] = 30000
+
+    reference = measure_references(image, rois[1], black_roi)
+
+    assert reference.black_std / reference.black_mean > 0.10
+    assert reference.quality_warnings
+    assert "Black" in reference.quality_warnings[0]
 
 
 def test_normalized_calculation_text_records_formula() -> None:

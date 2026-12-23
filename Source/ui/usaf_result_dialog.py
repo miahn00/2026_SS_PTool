@@ -219,6 +219,13 @@ class UsafResultDialog(QDialog):
                     f"\nImax pixel: X={imax_point['x']}, Y={imax_point['y']}    "
                     f"Imin pixel: X={imin_point['x']}, Y={imin_point['y']}"
                 )
+            warnings = detail.get("reference_quality_warnings", [])
+            values += (
+                f"\nReference CV: White {detail.get('white_cv_percent', 0.0):.1f}% / "
+                f"Black {detail.get('black_cv_percent', 0.0):.1f}%"
+            )
+            if warnings:
+                values += "\n주의: " + " / ".join(warnings)
         header = (
             f"USAF ROI {item.roi_number} 측정 결과\n"
             f"분석 일시: {analyzed_at}    파일명: {source_filename}\n"

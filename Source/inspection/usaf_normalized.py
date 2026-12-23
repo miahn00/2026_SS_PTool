@@ -22,6 +22,7 @@ class UsafReferenceResult:
     black_mean: float
     black_std: float
     reference_ctf: float
+    quality_warnings: tuple[str, ...] = ()
 
 
 def _gray(image: NDArray[np.generic]) -> NDArray[np.float64]:
@@ -42,10 +43,20 @@ def measure_references(
     reference_ctf = (white_mean - black_mean) / (white_mean + black_mean)
     if reference_ctf < 0.02:
         raise ValueError("White/Black 기준 대비가 너무 낮아 정규화할 수 없습니다.")
+    quality_warnings: list[str] = []
     for name, mean, std in (("White", white_mean, white_std), ("Black", black_mean, black_std)):
         if mean > 0 and std / mean > 0.10:
-            raise ValueError(f"{name} 기준 ROI 균일도가 부족합니다 (CV {std / mean * 100:.1f}%).")
-    return UsafReferenceResult(white_mean, white_std, black_mean, black_std, reference_ctf)
+            quality_warnings.append(
+                f"{name} 기준 ROI 균일도 주의 (CV {std / mean * 100:.1f}%, 권장 10% 이하)"
+            )
+    return UsafReferenceResult(
+        white_mean,
+        white_std,
+        black_mean,
+        black_std,
+        reference_ctf,
+        tuple(quality_warnings),
+    )
 
 
 def center_band_profile(
@@ -248,6 +259,9 @@ def measure_rois_usaf_normalized(
                 "estimated_mtf": mtf / 100.0, "white_reference": reference.white_mean,
                 "white_std": reference.white_std, "black_reference": reference.black_mean,
                 "black_std": reference.black_std,
+                "white_cv_percent": reference.white_std / reference.white_mean * 100.0,
+                "black_cv_percent": reference.black_std / reference.black_mean * 100.0,
+                "reference_quality_warnings": list(reference.quality_warnings),
                 "peak_points": peak_points,
                 "valley_points": valley_points,
                 "selected_imax_point": max(peak_points, key=lambda point: point["value"]),
@@ -320,6 +334,12 @@ def normalized_calculation_text(result: BatchMtfResult) -> str:
             f"Y={detail['black_roi_bounds'][1]}..{detail['black_roi_bounds'][3]}, "
             f"N={detail['black_pixel_count']}, mean={ib:,.5f}"
         )
+        lines.append(
+            f"Reference uniformity: White CV={detail['white_cv_percent']:.3f}%, "
+            f"Black CV={detail['black_cv_percent']:.3f}% (recommended <= 10%)"
+        )
+        for warning in detail.get("reference_quality_warnings", []):
+            lines.append(f"Reference quality warning: {warning}")
         lines.append(f"CTF0 = ({iw:,.5f} - {ib:,.5f}) / ({iw:,.5f} + {ib:,.5f}) = {detail['reference_ctf']:.8f} = {detail['reference_ctf']*100:.5f}%")
         lines.append(f"CTF_raw = ({detail['bright_level']:,.5f} - {detail['dark_level']:,.5f}) / ({detail['bright_level']:,.5f} + {detail['dark_level']:,.5f}) = {detail['raw_ctf']:.8f} = {detail['raw_ctf']*100:.5f}%")
         lines.append(f"CTF_norm = CTF_raw / CTF0 = {detail['raw_ctf']:.8f} / {detail['reference_ctf']:.8f} = {detail['normalized_ctf']:.8f} = {detail['normalized_ctf']*100:.5f}%")
