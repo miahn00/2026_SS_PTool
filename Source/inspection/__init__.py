@@ -53,6 +53,7 @@ from .slanted_edge_batch import (
 from .usaf_normalized import (
     UsafReferenceResult,
     center_band_profile,
+    center_band_profiles,
     detect_three_bar_levels,
     measure_rois_usaf_normalized,
     normalized_calculation_text,
@@ -105,6 +106,7 @@ __all__ = [
     "measure_rois_slanted_edge",
     "UsafReferenceResult",
     "center_band_profile",
+    "center_band_profiles",
     "detect_three_bar_levels",
     "measure_rois_usaf_normalized",
     "normalized_calculation_text",

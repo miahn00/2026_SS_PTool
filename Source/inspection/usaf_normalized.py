@@ -51,21 +51,56 @@ def measure_references(
 def center_band_profile(
     roi_image: NDArray[np.generic], direction: str, band_width: int
 ) -> tuple[NDArray[np.float64], tuple[int, int]]:
+    profile, _, _, band = center_band_profiles(roi_image, direction, band_width)
+    return profile, band
+
+
+def center_band_profiles(
+    roi_image: NDArray[np.generic], direction: str, band_width: int
+) -> tuple[
+    NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], tuple[int, int]
+]:
+    """Return detection mean plus per-position MAX/MIN band envelopes."""
     gray = _gray(roi_image)
     band_width = max(1, int(band_width))
     if direction == "V":
         start = max(0, (gray.shape[0] - band_width) // 2)
         end = min(gray.shape[0], start + band_width)
-        profile = np.median(gray[start:end, :], axis=0)
+        band_pixels = gray[start:end, :]
+        profile = np.mean(band_pixels, axis=0)
+        peak_profile = np.max(band_pixels, axis=0)
+        valley_profile = np.min(band_pixels, axis=0)
     else:
         start = max(0, (gray.shape[1] - band_width) // 2)
         end = min(gray.shape[1], start + band_width)
-        profile = np.median(gray[:, start:end], axis=1)
-    return np.asarray(profile, dtype=np.float64), (start, end)
+        band_pixels = gray[:, start:end]
+        profile = np.mean(band_pixels, axis=1)
+        peak_profile = np.max(band_pixels, axis=1)
+        valley_profile = np.min(band_pixels, axis=1)
+    return (
+        np.asarray(profile, dtype=np.float64),
+        np.asarray(peak_profile, dtype=np.float64),
+        np.asarray(valley_profile, dtype=np.float64),
+        (start, end),
+    )
 
 
-def detect_three_bar_levels(profile: NDArray[np.generic]) -> dict:
+def detect_three_bar_levels(
+    profile: NDArray[np.generic],
+    peak_profile: NDArray[np.generic] | None = None,
+    valley_profile: NDArray[np.generic] | None = None,
+) -> dict:
     values = np.asarray(profile, dtype=np.float64)
+    peak_source = (
+        values if peak_profile is None
+        else np.asarray(peak_profile, dtype=np.float64)
+    )
+    valley_source = (
+        values if valley_profile is None
+        else np.asarray(valley_profile, dtype=np.float64)
+    )
+    if peak_source.shape != values.shape or valley_source.shape != values.shape:
+        raise ValueError("3-Bar MAX/MIN 프로파일 크기가 일치하지 않습니다.")
     if values.size < 12:
         raise ValueError("3-Bar 중심 프로파일은 최소 12픽셀이 필요합니다.")
     # Scale smoothing with the sampled target size.  A fixed minimum of three
@@ -99,11 +134,8 @@ def detect_three_bar_levels(profile: NDArray[np.generic]) -> dict:
     if best is None:
         raise ValueError("3-Bar 봉우리·골의 주기와 순서가 유효하지 않습니다.")
     _, peak_indices, valley_indices = best
-    radius = max(1, kernel_size // 2)
-    def sample(index: int) -> float:
-        return float(np.median(values[max(0, index-radius):index+radius+1]))
-    peak_values = np.array([sample(int(i)) for i in peak_indices])
-    valley_values = np.array([sample(int(i)) for i in valley_indices])
+    peak_values = np.array([float(peak_source[int(i)]) for i in peak_indices])
+    valley_values = np.array([float(valley_source[int(i)]) for i in valley_indices])
     # Use the strongest bright peak and deepest intervening valley as the
     # requested maximum/minimum 3-bar contrast pair.  Keep every sampled value
     # in the detail payload so the selected pair remains auditable.
@@ -117,9 +149,44 @@ def detect_three_bar_levels(profile: NDArray[np.generic]) -> dict:
         "bright_peak_mean": float(peak_values.mean()),
         "dark_valley_mean": float(valley_values.mean()),
         "level_selection": "MAX_PEAK_MIN_VALLEY",
+        "level_sampling": "BAND_MAX_AT_PEAK_BAND_MIN_AT_VALLEY",
+        "detection_profile": values.tolist(),
+        "peak_envelope": peak_source.tolist(),
+        "valley_envelope": valley_source.tolist(),
         "mean_peak_spacing_pixels": float(np.diff(peak_indices).mean()),
         "smoothing_kernel_pixels": kernel_size,
     }
+
+
+def _level_points(
+    roi_image: NDArray[np.generic],
+    roi: RoiData,
+    direction: str,
+    band: tuple[int, int],
+    indices: list[int],
+    *,
+    maximum: bool,
+) -> list[dict[str, int | float]]:
+    """Map detected profile positions to auditable source-image pixels."""
+    gray = _gray(roi_image)
+    start, end = band
+    points: list[dict[str, int | float]] = []
+    for profile_index in indices:
+        if direction == "V":
+            samples = gray[start:end, profile_index]
+            offset = int(np.argmax(samples) if maximum else np.argmin(samples))
+            local_x, local_y = int(profile_index), start + offset
+        else:
+            samples = gray[profile_index, start:end]
+            offset = int(np.argmax(samples) if maximum else np.argmin(samples))
+            local_x, local_y = start + offset, int(profile_index)
+        points.append({
+            "profile_index": int(profile_index),
+            "x": roi.x + local_x,
+            "y": roi.y + local_y,
+            "value": float(gray[local_y, local_x]),
+        })
+    return points
 
 
 def measure_rois_usaf_normalized(
@@ -143,8 +210,17 @@ def measure_rois_usaf_normalized(
             if analysis.status != "READY":
                 raise ValueError(analysis.message)
             direction = roi.direction if roi.direction in {"H", "V"} else analysis.detected_direction
-            profile, band = center_band_profile(extract_roi(image, roi), direction, band_width)
-            detail = detect_three_bar_levels(profile)
+            roi_image = extract_roi(image, roi)
+            profile, peak_profile, valley_profile, band = center_band_profiles(
+                roi_image, direction, band_width
+            )
+            detail = detect_three_bar_levels(profile, peak_profile, valley_profile)
+            peak_points = _level_points(
+                roi_image, roi, direction, band, detail["peak_indices"], maximum=True
+            )
+            valley_points = _level_points(
+                roi_image, roi, direction, band, detail["valley_indices"], maximum=False
+            )
             bright, dark = detail["bright_level"], detail["dark_level"]
             raw_ctf = (bright - dark) / (bright + dark)
             normalized_ctf = raw_ctf / reference.reference_ctf
@@ -172,6 +248,15 @@ def measure_rois_usaf_normalized(
                 "estimated_mtf": mtf / 100.0, "white_reference": reference.white_mean,
                 "white_std": reference.white_std, "black_reference": reference.black_mean,
                 "black_std": reference.black_std,
+                "peak_points": peak_points,
+                "valley_points": valley_points,
+                "selected_imax_point": max(peak_points, key=lambda point: point["value"]),
+                "selected_imin_point": min(valley_points, key=lambda point: point["value"]),
+                "pattern_roi_bounds": [roi.x, roi.y, roi.x + roi.width - 1, roi.y + roi.height - 1],
+                "white_roi_bounds": [whites[0].x, whites[0].y, whites[0].x + whites[0].width - 1, whites[0].y + whites[0].height - 1],
+                "black_roi_bounds": [blacks[0].x, blacks[0].y, blacks[0].x + blacks[0].width - 1, blacks[0].y + blacks[0].height - 1],
+                "white_pixel_count": whites[0].width * whites[0].height,
+                "black_pixel_count": blacks[0].width * blacks[0].height,
                 "harmonic_assumption": "CTF(3f), CTF(5f), ... = 0",
             })
             results.append(RoiMtfResult(
@@ -205,11 +290,36 @@ def normalized_calculation_text(result: BatchMtfResult) -> str:
             lines.extend([f"Reason: {item.message}", ""])
             continue
         peaks, valleys = detail["peak_values"], detail["valley_values"]
+        lines.append(
+            f"Pattern ROI bounds (inclusive): X={detail['pattern_roi_bounds'][0]}..{detail['pattern_roi_bounds'][2]}, "
+            f"Y={detail['pattern_roi_bounds'][1]}..{detail['pattern_roi_bounds'][3]}"
+        )
+        lines.append(f"Band width: {detail['band_width_pixels']} px | Direction: {item.detected_direction}")
+        for index, point in enumerate(detail["peak_points"], 1):
+            lines.append(
+                f"Peak {index}: profile[{point['profile_index']}] -> "
+                f"pixel(X={point['x']}, Y={point['y']}) = {point['value']:,.5f}"
+            )
+        for index, point in enumerate(detail["valley_points"], 1):
+            lines.append(
+                f"Valley {index}: profile[{point['profile_index']}] -> "
+                f"pixel(X={point['x']}, Y={point['y']}) = {point['value']:,.5f}"
+            )
         lines.append("Bright peaks: " + ", ".join(f"{v:,.3f}" for v in peaks))
         lines.append("Dark valleys: " + ", ".join(f"{v:,.3f}" for v in valleys))
         lines.append(f"I_max = max({', '.join(f'{v:,.3f}' for v in peaks)}) = {detail['bright_level']:,.5f}")
         lines.append(f"I_min = min({', '.join(f'{v:,.3f}' for v in valleys)}) = {detail['dark_level']:,.5f}")
         iw, ib = detail["white_reference"], detail["black_reference"]
+        lines.append(
+            f"White ROI (inclusive): X={detail['white_roi_bounds'][0]}..{detail['white_roi_bounds'][2]}, "
+            f"Y={detail['white_roi_bounds'][1]}..{detail['white_roi_bounds'][3]}, "
+            f"N={detail['white_pixel_count']}, mean={iw:,.5f}"
+        )
+        lines.append(
+            f"Black ROI (inclusive): X={detail['black_roi_bounds'][0]}..{detail['black_roi_bounds'][2]}, "
+            f"Y={detail['black_roi_bounds'][1]}..{detail['black_roi_bounds'][3]}, "
+            f"N={detail['black_pixel_count']}, mean={ib:,.5f}"
+        )
         lines.append(f"CTF0 = ({iw:,.5f} - {ib:,.5f}) / ({iw:,.5f} + {ib:,.5f}) = {detail['reference_ctf']:.8f} = {detail['reference_ctf']*100:.5f}%")
         lines.append(f"CTF_raw = ({detail['bright_level']:,.5f} - {detail['dark_level']:,.5f}) / ({detail['bright_level']:,.5f} + {detail['dark_level']:,.5f}) = {detail['raw_ctf']:.8f} = {detail['raw_ctf']*100:.5f}%")
         lines.append(f"CTF_norm = CTF_raw / CTF0 = {detail['raw_ctf']:.8f} / {detail['reference_ctf']:.8f} = {detail['normalized_ctf']:.8f} = {detail['normalized_ctf']*100:.5f}%")

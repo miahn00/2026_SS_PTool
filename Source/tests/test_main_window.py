@@ -178,6 +178,46 @@ def test_usaf_roi_shows_imax_imin_preview_before_inspection(tmp_path) -> None:
     app.processEvents()
 
 
+def test_normalized_reference_rois_show_applied_values_before_inspection(
+    tmp_path,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(tmp_path / "optical_settings.json")
+    image = np.full((80, 120), 30000, dtype=np.uint16)
+    image[10:30, 10:30] = 58000
+    image[40:60, 10:30] = 27000
+    window._frame = SimpleNamespace(image=image, source_type="file")
+    pixmap = QPixmap(120, 80)
+    pixmap.fill(Qt.GlobalColor.black)
+    window.viewer.set_image(pixmap, 120, 80)
+    window.measurement_mode_combo.setCurrentText("USAF 차트")
+    window.usaf_normalized_checkbox.setChecked(True)
+
+    white = window.viewer.add_roi(
+        RoiData(
+            1, "White Reference", 10, 10, 20, 20,
+            include_in_judgment=False, roi_role="WHITE_REFERENCE",
+        )
+    )
+    black = window.viewer.add_roi(
+        RoiData(
+            2, "Black Reference", 10, 40, 20, 20,
+            include_in_judgment=False, roi_role="BLACK_REFERENCE",
+        )
+    )
+    app.processEvents()
+
+    assert "White 58000.0" in white._label.text()
+    assert "Black 27000.0" in black._label.text()
+
+    window._set_black_level_controls(True, 20000)
+    app.processEvents()
+    assert "White 38000.0" in white._label.text()
+    assert "Black 7000.0" in black._label.text()
+    window.close()
+    app.processEvents()
+
+
 def test_normalized_usaf_line_geometry_snaps_and_sets_bar_direction(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
     window = MainWindow(tmp_path / "optical_settings.json")

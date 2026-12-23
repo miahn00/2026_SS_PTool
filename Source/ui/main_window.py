@@ -69,7 +69,7 @@ from inspection import (
     evaluate_minimum_ri,
     analyze_checkerboard,
     calculate_ctf,
-    center_band_profile,
+    center_band_profiles,
     detect_three_bar_levels,
     extract_roi,
     measure_rois_usaf_normalized,
@@ -1264,9 +1264,17 @@ class MainWindow(QMainWindow):
         image = self._measurement_image(source)
         normalized = self.usaf_normalized_checkbox.isChecked()
         for roi in self.viewer.roi_data():
-            if roi.roi_role != "PATTERN":
-                continue
             try:
+                if roi.roi_role in {"WHITE_REFERENCE", "BLACK_REFERENCE"}:
+                    reference = extract_roi(image, roi).astype(np.float64)
+                    if reference.ndim == 3:
+                        reference = reference[..., :3].mean(axis=2)
+                    value = float(reference.mean())
+                    label = "White" if roi.roi_role == "WHITE_REFERENCE" else "Black"
+                    self.viewer.set_roi_measurement_result(
+                        roi.number, "PREVIEW", f"{label} {value:.1f}"
+                    )
+                    continue
                 analysis = analyze_roi(image, roi)
                 if analysis.status != "READY":
                     raise ValueError(analysis.message)
@@ -1277,12 +1285,14 @@ class MainWindow(QMainWindow):
                 )
                 directions[roi.number] = direction
                 if normalized:
-                    profile, _ = center_band_profile(
+                    profile, peak_profile, valley_profile, _ = center_band_profiles(
                         extract_roi(image, roi),
                         direction,
                         self.usaf_band_width_spin.value(),
                     )
-                    detail = detect_three_bar_levels(profile)
+                    detail = detect_three_bar_levels(
+                        profile, peak_profile, valley_profile
+                    )
                     text = (
                         f"Imax {detail['bright_level']:.1f}\n"
                         f"Imin {detail['dark_level']:.1f}"
@@ -1587,7 +1597,7 @@ class MainWindow(QMainWindow):
             image=image,
             result_image=result_image,
             result=result,
-            algorithm_version="usaf-3bar-normalized-v1" if normalized else "usaf-ctf-v1",
+            algorithm_version="usaf-3bar-normalized-v2" if normalized else "usaf-ctf-v1",
             rois=rois,
             frame_number=int(getattr(self._frame, "frame_number", 0)),
             popup_figure=self._usaf_result_dialog.figure,

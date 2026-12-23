@@ -111,7 +111,7 @@ class UsafResultDialog(QDialog):
             axes.set_yticks([])
             return
         pixels = np.arange(profile.size)
-        axes.plot(pixels, profile, color="#1565c0", linewidth=1.4, label="Average profile")
+        axes.plot(pixels, profile, color="#1565c0", linewidth=1.4, label="Detection mean")
         if item.measurement is not None:
             axes.axhline(
                 item.measurement.bright_level,
@@ -129,6 +129,17 @@ class UsafResultDialog(QDialog):
             )
         if item.normalization_detail:
             detail = item.normalization_detail
+            peak_envelope = detail.get("peak_envelope")
+            valley_envelope = detail.get("valley_envelope")
+            if peak_envelope and valley_envelope:
+                axes.plot(
+                    pixels, peak_envelope, color="#ef5350", linewidth=0.8,
+                    alpha=0.7, label="Band MAX",
+                )
+                axes.plot(
+                    pixels, valley_envelope, color="#5c6bc0", linewidth=0.8,
+                    alpha=0.7, label="Band MIN",
+                )
             axes.scatter(
                 detail["peak_indices"], detail["peak_values"],
                 color="#d32f2f", marker="o", zorder=5, label="3-Bar peaks",
@@ -164,6 +175,17 @@ class UsafResultDialog(QDialog):
                 roi_image if roi_image.ndim == 2 else roi_image[..., :3],
                 cmap="gray",
             )
+            if item.normalization_detail:
+                detail = item.normalization_detail
+                for points, color, marker in (
+                    (detail.get("peak_points", []), "#ff1744", "o"),
+                    (detail.get("valley_points", []), "#00e5ff", "v"),
+                ):
+                    preview_axes.scatter(
+                        [point["x"] - roi.x for point in points],
+                        [point["y"] - roi.y for point in points],
+                        c=color, marker=marker, s=30,
+                    )
         preview_axes.set_title(
             f"ROI {item.roi_number} 측정 영상", fontproperties=KOREAN_FONT
         )
@@ -183,6 +205,8 @@ class UsafResultDialog(QDialog):
         )
         if item.normalization_detail:
             detail = item.normalization_detail
+            imax_point = detail.get("selected_imax_point")
+            imin_point = detail.get("selected_imin_point")
             values += (
                 f"\nCTF0: {detail['reference_ctf'] * 100:.3f}%    "
                 f"CTF_raw: {detail['raw_ctf'] * 100:.3f}%    "
@@ -190,6 +214,11 @@ class UsafResultDialog(QDialog):
                 f"MTF(first order): pi/4 x {detail['normalized_ctf']:.5f} "
                 f"= {detail['estimated_mtf'] * 100:.3f}%"
             )
+            if imax_point and imin_point:
+                values += (
+                    f"\nImax pixel: X={imax_point['x']}, Y={imax_point['y']}    "
+                    f"Imin pixel: X={imin_point['x']}, Y={imin_point['y']}"
+                )
         header = (
             f"USAF ROI {item.roi_number} 측정 결과\n"
             f"분석 일시: {analyzed_at}    파일명: {source_filename}\n"
